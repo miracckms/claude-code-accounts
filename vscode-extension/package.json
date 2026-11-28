@@ -1,0 +1,113 @@
+{
+  "name": "claude-accounts",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "0.2.0",
+  "publisher": "miracckms",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "claudeAccounts",
+          "title": "%container.title%",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "claudeAccounts": [
+        {
+          "type": "webview",
+          "id": "claudeAccounts.view",
+          "name": "%view.name%"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "claudeAccounts.switch",
+        "title": "%cmd.switch%",
+        "category": "%category%",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "claudeAccounts.next",
+        "title": "%cmd.next%",
+        "category": "%category%"
+      },
+      {
+        "command": "claudeAccounts.refresh",
+        "title": "%cmd.refresh%",
+        "category": "%category%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "claudeAccounts.add",
+        "title": "%cmd.add%",
+        "category": "%category%",
+        "icon": "$(add)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "claudeAccounts.refresh",
+          "when": "view == claudeAccounts.view",
+          "group": "navigation@1"
+        },
+        {
+          "command": "claudeAccounts.add",
+          "when": "view == claudeAccounts.view",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "%config.title%",
+      "properties": {
+        "claudeAccounts.cliPath": {
+          "type": "string",
+          "default": "~/.local/bin/claude-account",
+          "description": "%config.cliPath%"
+        },
+        "claudeAccounts.refreshMinutes": {
+          "type": "number",
+          "default": 15,
+          "minimum": 0,
+          "description": "%config.refreshMinutes%"
+        },
+        "claudeAccounts.confirmBeforeSwitch": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.confirmBeforeSwitch%"
+        },
+        "claudeAccounts.aliases": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "%config.aliases%"
+        }
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miracckms/claude-code-accounts"
+  }
+}

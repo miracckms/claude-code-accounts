@@ -1,0 +1,16 @@
+{
+  "displayName": "Claude Code accounts",
+  "description": "See every Claude Code account and its usage limits, and switch with one click.",
+  "container.title": "Claude accounts",
+  "view.name": "Accounts",
+  "category": "Claude accounts",
+  "cmd.switch": "Switch account",
+  "cmd.next": "Switch to the next account with room",
+  "cmd.refresh": "Refresh limits",
+  "cmd.add": "Add account",
+  "config.title": "Claude accounts",
+  "config.cliPath": "Path to the claude-account command.",
+  "config.refreshMinutes": "Fetch fresh usage for every account this often (0 turns it off). Each refresh starts Claude Code once per account for a few seconds.",
+  "config.confirmBeforeSwitch": "Ask before switching. Switching reloads the window, which stops a Claude reply that is still running.",
+  "config.aliases": "Short names per e-mail address, for example {\"me@gmail.com\": \"personal\"}."
+}

@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""claude-account: switch Claude Code between several claude.ai accounts.
+
+Each extra account gets its own config directory (CLAUDE_CONFIG_DIR), so it
+keeps its own login: Claude Code keys the macOS Keychain entry to that
+directory. Everything else (transcripts, history, CLAUDE.md, skills, plugins,
+settings) is a symlink back into ~/.claude, so every account sees the same
+sessions and you can continue where the previous account ran out.
+
+The account in ~/.claude itself is called "default".
+
+  claude-account list                 accounts, and which one VS Code uses
+  claude-account add <email>          create an account directory
+  claude-account login <email>        sign that account in (once, in a terminal)
+  claude-account use <email|default>  point VS Code at that account
+  claude-account next                 switch VS Code to the next account
+  claude-account run <email> [args]   run the claude CLI as that account
+  claude-account refresh [--force]    fetch usage limits for every signed-in account
+  claude-account status               ask Claude Code who is signed in, per account
+  claude-account json                 everything above as JSON (read by the extension)
+  claude-account remove <email>       sign out and delete an account directory
+
+This script never reads or copies login credentials. It only creates
+directories and symlinks, copies your MCP server list, and edits one VS Code
+setting (claudeCode.environmentVariables).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+SHARED_ROOT = os.path.join(HOME, ".claude")
+SHARED_CONFIG = os.path.join(HOME, ".claude.json")
+ACCOUNTS_ROOT = os.path.join(HOME, ".claude-accounts")
+if sys.platform == "darwin":
+    VSCODE_SETTINGS = os.path.join(HOME, "Library", "Application Support", "Code", "User", "settings.json")
+else:
+    VSCODE_SETTINGS = os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "Code", "User", "settings.json"
+    )
+SETTING_KEY = "claudeCode.environmentVariables"
+ENV_NAME = "CLAUDE_CONFIG_DIR"
+
+# Entries of ~/.claude that stay separate per account. Everything else is shared.
+PER_ACCOUNT = {
+    ".credentials.json",  # Keychain fallback: the login itself
+    ".claude.json",
+    "backups",  # backups of the account's own .claude.json
+    "cache",
+    "telemetry",
+    "statsig",
+    "sessions",  # per-process keys of running sessions
+    "mcp-needs-auth-cache.json",
+    ".DS_Store",
+}
+
+# Shared directories that may not exist yet. Created in ~/.claude up front so
+# that an account never ends up with a private copy of one.
+ENSURE_SHARED_DIRS = ["projects", "skills", "agents", "commands", "rules", "plugins", "todos"]
+
+# Keys of ~/.claude.json copied into a new account's own .claude.json.
+# Anything tied to the signed-in account (oauthAccount, userID, caches) is not.
+SEED_KEYS = [
+    "mcpServers",
+    "projects",
+    "githubRepoPaths",
+    "hasCompletedOnboarding",
+    "lastOnboardingVersion",
+    "hasIdeOnboardingBeenShown",
+    "shiftEnterKeyBindingInstalled",
+    "installMethod",
+    "autoUpdates",
+    "theme",
+    "editorMode",
+]
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+class UserError(Exception):
+    """An error with a message meant for the user, printed without a traceback."""
+
+
+def die(msg, code=1):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def account_dir(name):
+    return os.path.join(ACCOUNTS_ROOT, name)
+
+
+def list_accounts():
+    if not os.path.isdir(ACCOUNTS_ROOT):
+        return []
+    return sorted(
+        n for n in os.listdir(ACCOUNTS_ROOT)
+        if not n.startswith(".") and os.path.isdir(account_dir(n))
+    )
+
+
+def resolve(name):
+    """Return 'default' or an existing account name (case-insensitive)."""
+    if name.lower() == "default":
+        return "default"
+    for n in list_accounts():
+        if n.lower() == name.lower():
+            return n
+    die(f"no account named {name}. Create it with: claude-account add {name}")
+
+
+def read_json(path):
+    """Parsed JSON, or None when missing or caught half-written by Claude Code."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def write_json_atomic(path, data, mode=None):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def signed_in_email(config_path):
+    data = read_json(config_path) or {}
+    acct = data.get("oauthAccount") or {}
+    return acct.get("emailAddress") or "-"
+
+
+# ------------------------------------------------------------------ links ---
+
+def link_shared(name):
+    """Make every shared entry of ~/.claude a symlink inside the account dir."""
+    d = account_dir(name)
+    for sub in ENSURE_SHARED_DIRS:
+        os.makedirs(os.path.join(SHARED_ROOT, sub), exist_ok=True)
+
+    notes = []
+    for entry in sorted(os.listdir(SHARED_ROOT)):
+        if entry in PER_ACCOUNT:
+            continue
+        target = os.path.join(SHARED_ROOT, entry)
+        link = os.path.join(d, entry)
+        if os.path.islink(link):
+            if os.readlink(link) == target:
+                continue
+            os.unlink(link)
+        elif os.path.exists(link):
+            # Claude Code created a private copy before this entry was shared.
+            # Never delete it: park it next to the account and say so.
+            parked = f"{link}.private-{time.strftime('%Y%m%d-%H%M%S')}"
+            os.rename(link, parked)
+            notes.append(f"kept a private copy aside: {parked}")
+        os.symlink(target, link)
+    return notes
+
+
+def sync_mcp_servers(name):
+    """Copy the MCP server list from ~/.claude.json into the account's config."""
+    src = read_json(SHARED_CONFIG) or {}
+    path = os.path.join(account_dir(name), ".claude.json")
+    dst = read_json(path)
+    if dst is None or "mcpServers" not in src:
+        return
+    if dst.get("mcpServers") != src["mcpServers"]:
+        dst["mcpServers"] = src["mcpServers"]
+        write_json_atomic(path, dst, 0o600)
+
+
+# ---------------------------------------------------------------- vscode ---
+
+def strip_jsonc(text):
+    """VS Code settings are JSONC: allow // and /* */ comments and trailing commas.
+
+    Returns (strict_json_text, had_comments).
+    """
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    had_comments = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            had_comments = True
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            had_comments = True
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif c == ",":
+            # Drop a comma that is followed (after whitespace) by } or ].
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), had_comments
+
+
+def read_vscode_settings():
+    """Return (settings, had_comments). Missing file -> ({}, False)."""
+    try:
+        with open(VSCODE_SETTINGS, encoding="utf-8") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}, False
+    if not raw.strip():
+        return {}, False
+    text, had_comments = strip_jsonc(raw)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise UserError(f"cannot read VS Code settings ({VSCODE_SETTINGS}): {e}")
+    if not isinstance(data, dict):
+        raise UserError(f"VS Code settings are not a JSON object: {VSCODE_SETTINGS}")
+    return data, had_comments
+
+
+def vscode_current():
+    try:
+        data, _ = read_vscode_settings()
+    except UserError:
+        return "default"
+    for item in data.get(SETTING_KEY, []) or []:
+        if isinstance(item, dict) and item.get("name") == ENV_NAME:
+            value = item.get("value", "")
+            prefix = ACCOUNTS_ROOT + os.sep
+            if value.startswith(prefix):
+                return value[len(prefix):].split(os.sep)[0]
+            return value
+    return "default"
+
+
+def vscode_set(name):
+    data, had_comments = read_vscode_settings()
+    if had_comments:
+        # Rewriting the file would throw the comments away.
+        value = "[]" if name == "default" else json.dumps([{"name": ENV_NAME, "value": account_dir(name)}])
+        raise UserError(
+            f"{VSCODE_SETTINGS} has comments, which this command would lose.\n"
+            "       Switch from the Claude accounts panel in VS Code instead, or set by hand:\n"
+            f'       "{SETTING_KEY}": {value}'
+        )
+    os.makedirs(os.path.dirname(VSCODE_SETTINGS), exist_ok=True)
+
+    backup = VSCODE_SETTINGS + ".claude-account.bak"
+    if os.path.exists(VSCODE_SETTINGS) and not os.path.exists(backup):
+        shutil.copy2(VSCODE_SETTINGS, backup)
+
+    env = [
+        i for i in (data.get(SETTING_KEY) or [])
+        if not (isinstance(i, dict) and i.get("name") == ENV_NAME)
+    ]
+    if name != "default":
+        # Absolute path: the extension does not expand "~".
+        env.append({"name": ENV_NAME, "value": account_dir(name)})
+    if env:
+        data[SETTING_KEY] = env
+    else:
+        data.pop(SETTING_KEY, None)
+    write_json_atomic(VSCODE_SETTINGS, data)
+
+
+# -------------------------------------------------------------- commands ---
+
+def cmd_list(_args):
+    current = vscode_current()
+    rows = [("default", SHARED_ROOT, signed_in_email(SHARED_CONFIG))]
+    for n in list_accounts():
+        rows.append((n, account_dir(n), signed_in_email(os.path.join(account_dir(n), ".claude.json"))))
+    width = max(len(r[0]) for r in rows) + 2
+    print(f"  {'Account':<{width}}Signed in as")
+    for n, _d, email in rows:
+        mark = "*" if n == current else " "
+        warn = "   <- wrong account, run: claude-account login " + n if n != "default" and email != "-" and email.lower() != n.lower() else ""
+        print(f"{mark} {n:<{width}}{email}{warn}")
+    print("\n* = the account VS Code uses")
+
+
+def cmd_add(args):
+    if len(args) != 1:
+        die("usage: claude-account add <email>")
+    name = args[0].strip()
+    if name.lower() == "default" or not EMAIL_RE.match(name):
+        die(f"use the account's e-mail address as its name, not: {name}")
+    for n in list_accounts():
+        if n.lower() == name.lower():
+            die(f"account already exists: {n}")
+
+    d = account_dir(name)
+    os.makedirs(ACCOUNTS_ROOT, mode=0o700, exist_ok=True)
+    os.makedirs(d, mode=0o700)
+
+    src = read_json(SHARED_CONFIG) or {}
+    seed = {k: src[k] for k in SEED_KEYS if k in src}
+    write_json_atomic(os.path.join(d, ".claude.json"), seed, 0o600)
+    for note in link_shared(name):
+        print(note)
+
+    print(f"created {d}")
+    print("Next, sign it in once (opens your browser):")
+    print(f"  claude-account login {name}")
+
+
+def cmd_login(args):
+    if len(args) != 1:
+        die("usage: claude-account login <email>")
+    name = resolve(args[0])
+    if name != "default":
+        link_shared(name)
+    env = env_for(name)
+    print(f"Sign in with {name}.")
+    print("If your browser is already signed in to another Claude account, it approves that")
+    print("one without asking. Then close the tab it opens, and paste the 'visit:' link below")
+    print("into a private window instead.\n")
+    sys.exit(subprocess.call(["claude", "auth", "login"], env=env))
+
+
+def cmd_use(args):
+    # --no-vscode: only prepare the account directory. The VS Code extension
+    # uses it, because it changes the setting itself through the VS Code API.
+    no_vscode = "--no-vscode" in args
+    args = [a for a in args if a != "--no-vscode"]
+    if len(args) != 1:
+        die("usage: claude-account use <email|default> [--no-vscode]")
+    name = resolve(args[0])
+    if name != "default":
+        for note in link_shared(name):
+            print(note)
+        sync_mcp_servers(name)
+        if signed_in_email(os.path.join(account_dir(name), ".claude.json")) == "-":
+            print(f"note: {name} is not signed in yet. Run: claude-account login {name}")
+    if no_vscode:
+        print(f"prepared: {name}")
+        return
+    vscode_set(name)
+    print(f"VS Code now uses: {name}")
+    print("Reload VS Code to apply: Cmd+Shift+P, then 'Developer: Reload Window'.")
+
+
+def cmd_next(_args):
+    order = ["default"] + list_accounts()
+    current = vscode_current()
+    i = order.index(current) if current in order else -1
+    cmd_use([order[(i + 1) % len(order)]])
+
+
+def cmd_run(args):
+    if not args:
+        die("usage: claude-account run <email|default> [claude arguments]")
+    name = resolve(args[0])
+    if name != "default":
+        link_shared(name)
+        sync_mcp_servers(name)
+    os.execvpe("claude", ["claude"] + args[1:], env_for(name))
+
+
+def cmd_status(_args):
+    for name in ["default"] + list_accounts():
+        print(f"== {name}")
+        r = subprocess.run(["claude", "auth", "status"], env=env_for(name), capture_output=True, text=True)
+        print((r.stdout or r.stderr).strip() or "(no output)")
+        print()
+
+
+def cmd_remove(args):
+    if len(args) != 1:
+        die("usage: claude-account remove <email>")
+    name = resolve(args[0])
+    if name == "default":
+        die("the default account is ~/.claude itself and cannot be removed")
+    if not sys.stdin.isatty():
+        die("remove asks for confirmation: run it in a terminal")
+    d = account_dir(name)
+    ans = input(f"Sign {name} out and delete {d}? Shared sessions stay. Type yes: ")
+    if ans.strip() != "yes":
+        print("cancelled.")
+        return
+    # Point VS Code away first: if that fails, nothing has been removed yet.
+    if vscode_current() == name:
+        vscode_set("default")
+        print("VS Code was using it; switched back to default.")
+    subprocess.call(["claude", "auth", "logout"], env=env_for(name))
+    # rmtree removes the symlinks themselves and never follows them into ~/.claude.
+    shutil.rmtree(d)
+    print(f"removed {d}")
+
+
+def config_path_of(name):
+    return SHARED_CONFIG if name == "default" else os.path.join(account_dir(name), ".claude.json")
+
+
+# Variables that can carry another account's login, or tie a new claude
+# process to a running Claude session (which can hand over its own login).
+# A process started for an account must only ever see that account's directory.
+def _inherited_auth_var(key):
+    return key.startswith("CLAUDE") or key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+
+def env_for(name):
+    env = {k: v for k, v in os.environ.items() if not _inherited_auth_var(k)}
+    if name != "default":
+        env[ENV_NAME] = account_dir(name)
+    return env
+
+
+def account_info(name, current):
+    data = read_json(config_path_of(name)) or {}
+    acct = data.get("oauthAccount") or {}
+    cache = data.get("cachedUsageUtilization") or {}
+    util = cache.get("utilization") or {}
+    limits = []
+    for item in util.get("limits") or []:
+        scope = item.get("scope") or {}
+        model = (scope.get("model") or {}).get("display_name")
+        limits.append({
+            "kind": item.get("kind"),
+            "group": item.get("group"),
+            "model": model,
+            "percent": item.get("percent"),
+            "severity": item.get("severity"),
+            "resetsAt": item.get("resets_at"),
+            "isActive": bool(item.get("is_active")),
+        })
+    if not limits:
+        # Older cache layout: one object per window.
+        for key in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"):
+            w = util.get(key)
+            if isinstance(w, dict) and w.get("utilization") is not None:
+                limits.append({
+                    "kind": key, "group": "session" if key == "five_hour" else "weekly",
+                    "model": None, "percent": w.get("utilization"), "severity": None,
+                    "resetsAt": w.get("resets_at"), "isActive": False,
+                })
+    # A cache written for a different login is not this account's usage.
+    if cache.get("accountUuid") and acct.get("accountUuid") and cache["accountUuid"] != acct["accountUuid"]:
+        limits, cache = [], {}
+    return {
+        "name": name,
+        "email": acct.get("emailAddress"),
+        "displayName": acct.get("displayName"),
+        "plan": acct.get("planDisplayName") or acct.get("organizationRateLimitTier"),
+        "signedIn": bool(acct.get("emailAddress")),
+        # The directory is named after the account meant to sign in to it. A
+        # different address means someone signed in with the wrong account.
+        "mismatch": bool(
+            name != "default" and acct.get("emailAddress")
+            and acct["emailAddress"].lower() != name.lower()
+        ),
+        "isCurrent": name == current,
+        "usage": {"fetchedAt": cache.get("fetchedAtMs"), "limits": limits},
+    }
+
+
+def cmd_json(_args):
+    current = vscode_current()
+    names = ["default"] + list_accounts()
+    print(json.dumps({"current": current, "accounts": [account_info(n, current) for n in names]}))
+
+
+FRESH_SECONDS = 90
+
+
+def cmd_refresh(args):
+    """Fetch fresh usage for each account by running `claude -p /usage`.
+
+    /usage is a local command: it asks the usage endpoint with that account's
+    own login and stores the answer in its .claude.json. No model is called.
+
+    Only one refresh runs at a time (several VS Code windows may ask at once),
+    accounts fetched in the last 90 seconds are skipped unless --force is
+    given, and accounts that are not signed in are skipped.
+    """
+    import fcntl
+
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
+    names = [resolve(a) for a in args] if args else ["default"] + list_accounts()
+
+    os.makedirs(ACCOUNTS_ROOT, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(ACCOUNTS_ROOT, ".refresh.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # Another window is refreshing right now: wait for it instead of
+        # starting a second set of processes, then report its result.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+
+    now_ms = time.time() * 1000
+    todo = []
+    for name in names:
+        data = read_json(config_path_of(name)) or {}
+        if not (data.get("oauthAccount") or {}).get("emailAddress"):
+            continue  # not signed in: nothing to ask
+        fetched = (data.get("cachedUsageUtilization") or {}).get("fetchedAtMs") or 0
+        if not force and now_ms - fetched < FRESH_SECONDS * 1000:
+            continue
+        todo.append(name)
+
+    procs = []
+    for name in todo:
+        if name != "default":
+            link_shared(name)
+        p = subprocess.Popen(
+            ["claude", "-p", "/usage"], env=env_for(name), cwd=HOME,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        procs.append((name, p))
+    failed = []
+    for name, p in procs:
+        try:
+            if p.wait(timeout=120) != 0:
+                failed.append(name)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            failed.append(name)
+    if failed:
+        print("could not refresh: " + ", ".join(failed), file=sys.stderr)
+        sys.exit(1)
+
+
+COMMANDS = {
+    "json": cmd_json,
+    "refresh": cmd_refresh,
+    "list": cmd_list,
+    "add": cmd_add,
+    "login": cmd_login,
+    "use": cmd_use,
+    "next": cmd_next,
+    "run": cmd_run,
+    "status": cmd_status,
+    "remove": cmd_remove,
+}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd = COMMANDS.get(sys.argv[1])
+    if cmd is None:
+        die(f"unknown command: {sys.argv[1]} (see claude-account help)")
+    try:
+        cmd(sys.argv[2:])
+    except UserError as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:  # never show a traceback in the VS Code panel
+        die(f"{type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    main()

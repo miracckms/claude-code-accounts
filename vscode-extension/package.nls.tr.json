@@ -1,0 +1,16 @@
+{
+  "displayName": "Claude Code hesapları",
+  "description": "Tüm Claude Code hesaplarını ve limitlerini gör, tek tıkla geçiş yap.",
+  "container.title": "Claude hesapları",
+  "view.name": "Hesaplar",
+  "category": "Claude hesapları",
+  "cmd.switch": "Hesap değiştir",
+  "cmd.next": "Yeri olan sıradaki hesaba geç",
+  "cmd.refresh": "Limitleri yenile",
+  "cmd.add": "Hesap ekle",
+  "config.title": "Claude hesapları",
+  "config.cliPath": "claude-account komutunun yolu.",
+  "config.refreshMinutes": "Tüm hesapların limitlerini bu aralıkla yenile (0 kapatır). Her yenileme hesap başına birkaç saniyeliğine Claude Code başlatır.",
+  "config.confirmBeforeSwitch": "Geçmeden önce sor. Geçiş pencereyi yeniden yükler ve devam eden bir Claude cevabını durdurur.",
+  "config.aliases": "E-posta başına kısa ad, örneğin {\"ben@gmail.com\": \"kişisel\"}."
+}
