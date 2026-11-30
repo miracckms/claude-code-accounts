@@ -18,6 +18,8 @@ The account in ~/.claude itself is called "default".
   claude-account refresh [--force]    fetch usage limits for every signed-in account
   claude-account status               ask Claude Code who is signed in, per account
   claude-account json                 everything above as JSON (read by the extension)
+  claude-account sessions [--json]    running Claude conversations, their account and jobs
+  claude-account stop <pid>           stop a conversation still running as another account
   claude-account remove <email>       sign out and delete an account directory
 
 This script never reads or copies login credentials. It only creates
@@ -553,8 +555,181 @@ def cmd_refresh(args):
         sys.exit(1)
 
 
+# ------------------------------------------------------------- sessions ---
+#
+# Claude Code's VS Code extension keeps a conversation's claude process alive
+# across window reloads while it runs background jobs (dev servers, deploys),
+# and reattaches the tab to it. That process keeps the account it started
+# with. These commands make such processes visible, and stop one on request.
+
+SESSION_EXE = re.compile(r"(/native-binary/claude|/\.local/share/claude/versions/[^/\s]+|/bin/claude)$")
+# Short-lived helpers Claude runs all the time: not worth naming as a job.
+NOT_A_JOB = re.compile(r"^(sleep|head|tail|cat|grep|ugrep|rg|find|ls|sed|awk|wc|tee|sort|uniq|cut|tr|xargs|git|jq|curl|ps|lsof|security)$")
+MCP_HINT = re.compile(r"mcp|desktop-commander|context7|modelcontextprotocol", re.I)
+
+
+def _ps_table():
+    """pid -> (ppid, command line) for every process."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2])
+    return table
+
+
+def _config_dir_of(pid):
+    """The CLAUDE_CONFIG_DIR a process was started with ("" when unset).
+
+    Only that one variable is kept; the rest of the environment is not read
+    into memory beyond this parse.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                for item in f.read().split(b"\0"):
+                    if item.startswith(b"CLAUDE_CONFIG_DIR="):
+                        return item.split(b"=", 1)[1].decode(errors="replace")
+        except OSError:
+            return None
+        return ""
+    out = subprocess.run(["ps", "-E", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    if not out:
+        return None
+    m = re.search(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", out)
+    return m.group(1) if m else ""
+
+
+def _cwds(pids):
+    if not pids:
+        return {}
+    if sys.platform.startswith("linux"):
+        res = {}
+        for p in pids:
+            try:
+                res[p] = os.readlink(f"/proc/{p}/cwd")
+            except OSError:
+                pass
+        return res
+    out = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True).stdout
+    res, cur = {}, None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            cur = int(line[1:])
+        elif line.startswith("n") and cur is not None:
+            res[cur] = line[1:]
+    return res
+
+
+def _job_label(cmd):
+    tokens = cmd.split()
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0])
+    if NOT_A_JOB.match(exe) or MCP_HINT.search(cmd):
+        return None
+    if exe in ("bash", "sh", "zsh", "python3", "python", "node", "npm", "npx") and len(tokens) > 1:
+        rest = [t for t in tokens[1:] if not t.startswith("-")]
+        if exe in ("npm", "npx") and rest[:1] == ["exec"]:
+            rest = rest[1:]
+        if rest:
+            name = os.path.basename(rest[0])
+            # "nuxi dev", "vite build": keep a short subcommand, never a path.
+            sub = rest[1] if len(rest) > 1 and re.fullmatch(r"[a-z][a-z:-]{1,15}", rest[1]) else ""
+            return f"{name} {sub}".strip() if not name.endswith((".sh", ".py", ".mjs", ".js", ".ts")) else name
+    return exe
+
+
+def _jobs_under(pid, table, children):
+    """Readable names of the long-running work below a claude process."""
+    jobs = []
+    stack = list(children.get(pid, []))
+    while stack:
+        c = stack.pop()
+        cmd = table[c][1]
+        # Claude runs every shell command as `zsh -c source <snapshot> ...`: look inside.
+        if "shell-snapshots/snapshot-" in cmd:
+            stack.extend(children.get(c, []))
+            continue
+        label = _job_label(cmd)
+        if label and label not in jobs:
+            jobs.append(label)
+    return jobs
+
+
+def find_sessions():
+    table = _ps_table()
+    children = {}
+    for p, (pp, _) in table.items():
+        children.setdefault(pp, []).append(p)
+    found = []
+    for pid, (ppid, cmd) in table.items():
+        exe = cmd.split(" ")[0]
+        if not SESSION_EXE.search(exe):
+            continue
+        if " -p /usage" in cmd or " auth " in cmd:  # our own short-lived calls
+            continue
+        cfg = _config_dir_of(pid)
+        if cfg is None:
+            continue
+        cfg = cfg.rstrip("/")
+        prefix = ACCOUNTS_ROOT + os.sep
+        if cfg.startswith(prefix):
+            account = cfg[len(prefix):].split(os.sep)[0]
+        elif cfg in ("", SHARED_ROOT):
+            account = "default"
+        else:
+            account = cfg
+        found.append({"pid": pid, "ppid": ppid, "account": account,
+                      "orphaned": ppid == 1, "jobs": _jobs_under(pid, table, children)})
+    cwds = _cwds([s["pid"] for s in found])
+    for s in found:
+        s["cwd"] = cwds.get(s["pid"])
+    return sorted(found, key=lambda s: s["pid"])
+
+
+def cmd_sessions(args):
+    sessions = find_sessions()
+    if "--json" in args:
+        print(json.dumps({"current": vscode_current(), "sessions": sessions}))
+        return
+    current = vscode_current()
+    if not sessions:
+        print("no Claude sessions running")
+        return
+    for s in sessions:
+        mark = "  " if s["account"] == current else "! "
+        where = s["cwd"] or "?"
+        jobs = ", ".join(s["jobs"]) or "-"
+        print(f"{mark}pid {s['pid']:<7} {s['account']:<34} {where}   jobs: {jobs}")
+    stale = [s for s in sessions if s["account"] != current]
+    if stale:
+        print(f"\n! = still running as another account than the one VS Code uses ({current}).")
+        print("  New messages in those conversations can go to that account until the process ends.")
+        print("  Stop one when its jobs are done:  claude-account stop <pid>")
+
+
+def cmd_stop(args):
+    if not args or not all(a.isdigit() for a in args):
+        die("usage: claude-account stop <pid> [<pid>...]")
+    known = {s["pid"]: s for s in find_sessions()}
+    for a in args:
+        pid = int(a)
+        if pid not in known:
+            raise UserError(f"{pid} is not a running Claude session; nothing stopped")
+    for a in args:
+        pid = int(a)
+        os.kill(pid, 15)  # SIGTERM: Claude Code saves the conversation and exits
+        jobs = known[pid]["jobs"]
+        print(f"stopped {pid}" + (f" (its jobs end too: {', '.join(jobs)})" if jobs else ""))
+
+
 COMMANDS = {
     "json": cmd_json,
+    "sessions": cmd_sessions,
+    "stop": cmd_stop,
     "refresh": cmd_refresh,
     "list": cmd_list,
     "add": cmd_add,

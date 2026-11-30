@@ -16,6 +16,7 @@ Claude Code signs in to one account at a time. If you have more than one (work a
 - **Limits at a glance.** Every account's weekly and 5-hour limits, how full they are and when they reset. The account with the most room left is marked "recommended" once the current one passes 80%.
 - **One history.** Every account sees the same sessions, `CLAUDE.md`, skills, agents, plugins and settings, so you can continue a conversation where the last account ran out.
 - **Status bar.** The current account and how full it is, always visible. Click it to switch from a quick pick.
+- **Leftover conversations, made visible.** Claude keeps a conversation running across a window reload while it has background jobs, and that conversation keeps its old account. The panel lists them with their jobs, and stops one when you say so.
 - **Wrong-account guard.** If an account folder ends up signed in with a different address (an easy mistake in the browser), its card says so and offers to sign in again.
 - **Command line too.** `claude-account` does everything from a terminal, including `run` for a one-off session as another account.
 
@@ -96,6 +97,8 @@ Then reload VS Code once (*Cmd/Ctrl+Shift+P > Developer: Reload Window*) and ope
 | `claude-account refresh [--force]` | Fetch usage for every signed-in account |
 | `claude-account status` | Ask Claude Code who is signed in, per account |
 | `claude-account json` | Everything above as JSON (what the extension reads) |
+| `claude-account sessions` | Running Claude conversations: account, folder and background jobs. `!` marks those on another account than VS Code's |
+| `claude-account stop <pid>` | Stop one of those conversations (only Claude processes are accepted) |
 | `claude-account remove <email>` | Sign an account out and delete its folder (shared history stays) |
 
 ### Settings
@@ -112,6 +115,7 @@ The panel follows VS Code's display language: Turkish for `tr`, English otherwis
 ## Good to know
 
 - **Switching reloads the window.** A Claude reply that is still running in that window stops.
+- **Conversations with background jobs keep their account.** Claude Code keeps a conversation's process alive through a window reload while it runs jobs such as a dev server or a deploy, and reattaches the tab to it. Messages in that tab keep going to the old account (you may see its limit message) until the process ends. The panel shows these under *Still running as another account* with their jobs. Stop one when its jobs are done, or right away if you do not need them; the tool never stops anything on its own. Quitting VS Code completely does the same for all of them.
 - **The account setting is shared by every VS Code window.** After you switch in one window, the others keep the old account until they reload, and they show a notice with a reload button.
 - **Refreshing limits costs a few seconds of CPU.** It starts Claude Code once per account. Several windows share one run, and data fetched in the last 90 seconds is not fetched again.
 - **MCP servers follow the default account.** The `mcpServers` list in `~/.claude.json` is copied into the other accounts when you switch. Add MCP servers while on `default`.
@@ -125,6 +129,8 @@ The panel follows VS Code's display language: Turkish for `tr`, English otherwis
 **An account shows "wrong account".** It was signed in with a different address. Run `claude-account login <email>` and use a private browser window.
 
 **The panel says `claude-account` was not found.** Run `./install.sh` again, or set `claudeAccounts.cliPath`.
+
+**I switched, but a conversation still says the limit is reached.** That conversation is still running as the old account; see *Still running as another account* at the top of the panel, or `claude-account sessions`. Stop it there and send your message again.
 
 **Limits say "no limit data".** Press **Refresh**. An account that is not signed in has no data.
 

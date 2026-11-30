@@ -321,6 +321,40 @@ class CliTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.home, ".claude", "CLAUDE.md")))
 
 
+class SessionsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("claude_account_s", CLI)
+        cls.m = importlib.util.module_from_spec(importlib.util.spec_from_loader("claude_account_s", loader))
+        loader.exec_module(cls.m)
+
+    def test_job_labels(self):
+        label = self.m._job_label
+        self.assertEqual(label("bash scripts/deploy/dev-deploy.sh both"), "dev-deploy.sh")
+        self.assertEqual(label("npm exec nuxi dev"), "nuxi dev")
+        self.assertEqual(label("node /x/node_modules/.bin/vite build --mode prod"), "vite build")
+        self.assertEqual(label("/usr/bin/java -classpath x Main"), "java")
+        self.assertIsNone(label("sleep 10"))
+        self.assertIsNone(label("npm exec @playwright/mcp@latest"))
+        self.assertIsNone(label("node /x/desktop-commander/dist/index.js"))
+
+    def test_sessions_lists_only_claude_and_stop_refuses_anything_else(self):
+        env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="claude-account-s-"))
+        r = subprocess.run([sys.executable, CLI, "sessions", "--json"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        for s in data["sessions"]:
+            self.assertTrue({"pid", "account", "cwd", "jobs", "orphaned"} <= set(s))
+        # pid 1 (launchd/init) and this test process are not Claude sessions.
+        for pid in ("1", str(os.getpid())):
+            r = subprocess.run([sys.executable, CLI, "stop", pid], env=env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("not a running Claude session", r.stderr)
+        shutil.rmtree(env["HOME"], ignore_errors=True)
+
+
 class JsoncTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

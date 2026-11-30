@@ -72,6 +72,16 @@ const STRINGS = {
     statusBlocked: " (limit reached)",
     changedElsewhere: "The Claude account was switched to {0} in another window. Claude in this window still uses the old account until it reloads.",
     reloadNow: "Reload window",
+    staleTitle: "Still running as another account",
+    staleText: "Claude keeps a conversation's process alive while its background jobs run, even after a reload, so messages in that tab can still go to the old account. Stop it once its jobs are done.",
+    staleNoJobs: "no background jobs",
+    stopBtn: "Stop",
+    stopConfirm: "Stop the Claude conversation in {0}? It runs as {1}.",
+    stopConfirmJobs: "These jobs stop with it: {0}.",
+    stopped: "Stopped. Your next message in that tab continues as {0}.",
+    stopFailed: "Could not stop it: {0}",
+    staleNotice: "{0} Claude conversation(s) in this window still run as {1}. New messages there can go to that account.",
+    show: "Show",
   },
   tr: {
     loading: "Yükleniyor…",
@@ -129,6 +139,16 @@ const STRINGS = {
     statusBlocked: " (limit doldu)",
     changedElsewhere: "Claude hesabı başka bir pencerede {0} olarak değiştirildi. Bu penceredeki Claude, yeniden yüklenene kadar eski hesabı kullanır.",
     reloadNow: "Pencereyi yeniden yükle",
+    staleTitle: "Hâlâ başka bir hesapla çalışıyor",
+    staleText: "Claude, arka planda işi süren bir konuşmanın sürecini pencere yenilense de kapatmıyor. Bu yüzden o sekmedeki mesajlar eski hesaba gidebilir. İşleri bitince durdur.",
+    staleNoJobs: "arka plan işi yok",
+    stopBtn: "Durdur",
+    stopConfirm: "{0} klasöründeki Claude konuşması durdurulsun mu? {1} hesabıyla çalışıyor.",
+    stopConfirmJobs: "Bunlar da durur: {0}.",
+    stopped: "Durduruldu. O sekmeye yazacağın sonraki mesaj {0} hesabıyla devam eder.",
+    stopFailed: "Durdurulamadı: {0}",
+    staleNotice: "Bu penceredeki {0} Claude konuşması hâlâ {1} hesabıyla çalışıyor. Oradaki yeni mesajlar o hesaba gidebilir.",
+    show: "Göster",
   },
 };
 
@@ -142,7 +162,7 @@ function t(key, ...args) {
 
 // --------------------------------------------------------------- state ---
 
-let state = { data: null, lastJson: null, refreshing: false, switching: null, error: null };
+let state = { data: null, sessions: [], lastJson: null, refreshing: false, switching: null, error: null };
 let view = null;
 let statusItem = null;
 let pollTimer = null;
@@ -178,10 +198,13 @@ function runCli(args, timeoutMs = 30000) {
 async function loadData() {
   try {
     const out = await runCli(["json"]);
+    let sessionsOut = "";
+    try { sessionsOut = await runCli(["sessions", "--json"]); } catch (_) { /* optional */ }
     // Re-render only when something changed, so focus and scroll stay put.
-    if (out === state.lastJson && !state.error) return;
-    state.lastJson = out;
+    if (out + sessionsOut === state.lastJson && !state.error) return;
+    state.lastJson = out + sessionsOut;
     state.data = JSON.parse(out);
+    try { state.sessions = sessionsOut ? JSON.parse(sessionsOut).sessions : []; } catch (_) { state.sessions = []; }
     state.error = null;
   } catch (e) {
     state.error = { message: e.message, missing: !!e.missing };
@@ -312,6 +335,52 @@ async function switchTo(name) {
   }
 }
 
+function aliasOfName(name) {
+  const acc = state.data && state.data.accounts.find((a) => a.name === name);
+  return acc ? alias(acc) : name;
+}
+
+function staleSessions() {
+  const cur = state.data && state.data.current;
+  return (state.sessions || []).filter((s) => cur && s.account !== cur);
+}
+
+function folderName(cwd) {
+  return cwd ? path.basename(cwd) || cwd : "?";
+}
+
+async function stopSession(pid) {
+  const s = (state.sessions || []).find((x) => x.pid === pid);
+  if (!s) return;
+  const detail = s.jobs.length ? t("stopConfirmJobs", s.jobs.join(", ")) : t("staleNoJobs");
+  const ok = await vscode.window.showWarningMessage(
+    t("stopConfirm", folderName(s.cwd), aliasOfName(s.account)), { modal: true, detail }, t("stopBtn"));
+  if (!ok) return;
+  try {
+    await runCli(["stop", String(pid)]);
+    const cur = state.data && state.data.accounts.find((a) => a.isCurrent);
+    vscode.window.showInformationMessage(t("stopped", cur ? alias(cur) : "?"));
+  } catch (e) {
+    vscode.window.showErrorMessage(t("stopFailed", e.message));
+  }
+  state.lastJson = null;
+  await loadData();
+}
+
+// Once per window start: point out conversations in this window's folders
+// that still run as an older account.
+let staleNoticeShown = false;
+async function noticeStaleHere() {
+  if (staleNoticeShown || !state.data) return;
+  const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+  const here = staleSessions().filter((s) => s.cwd && folders.some((f) => s.cwd === f || s.cwd.startsWith(f + path.sep)));
+  if (!here.length) return;
+  staleNoticeShown = true;
+  const pick = await vscode.window.showWarningMessage(
+    t("staleNotice", here.length, aliasOfName(here[0].account)), t("show"));
+  if (pick) vscode.commands.executeCommand("claudeAccounts.view.focus");
+}
+
 // The account setting is shared by every VS Code window. Claude sessions in a
 // window that was not reloaded keep running as the old account, so say so.
 function configuredDir() {
@@ -433,6 +502,18 @@ function cardHtml(acc, recName) {
   </button>`;
 }
 
+function staleHtml() {
+  const stale = staleSessions();
+  if (!stale.length) return "";
+  const rows = stale.map((s) => `<div class="stale-row">
+      <div class="stale-info"><div class="stale-where">${esc(folderName(s.cwd))} · ${esc(aliasOfName(s.account))}</div>
+      <div class="stale-jobs">${esc(s.jobs.length ? s.jobs.join(", ") : t("staleNoJobs"))}</div></div>
+      <button class="stop" data-pid="${s.pid}">${t("stopBtn")}</button>
+    </div>`).join("");
+  return `<div class="warn-box stale"><div class="stale-title">${t("staleTitle")}</div>
+    <div class="stale-text">${t("staleText")}</div>${rows}</div>`;
+}
+
 function html() {
   const nonce = crypto.randomBytes(16).toString("base64");
   const data = state.data;
@@ -452,6 +533,7 @@ function html() {
         <button class="link" id="refresh" ${state.refreshing ? "disabled" : ""}>${t("refresh")}</button>
       </div>
       ${state.error ? `<div class="warn-box">${esc(state.error.message)}</div>` : ""}
+      ${staleHtml()}
       ${data.accounts.map((a) => cardHtml(a, rec)).join("")}
       <button class="add" id="add">${t("add")}</button>
       <p class="hint muted">${t("hint")}</p>`;
@@ -494,7 +576,17 @@ function html() {
   .warn-box { margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: .9em; line-height: 1.4;
     border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-errorForeground));
     background: var(--vscode-inputValidation-warningBackground, transparent); }
-  .toolbar + .warn-box { margin: 0 0 10px; }
+  .toolbar + .warn-box, .warn-box.stale { margin: 0 0 10px; }
+  .stale-title { font-weight: 600; margin-bottom: 4px; }
+  .stale-text { font-size: .92em; color: var(--vscode-descriptionForeground); margin-bottom: 6px; }
+  .stale-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); }
+  .stale-info { flex: 1; min-width: 0; }
+  .stale-where { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stale-jobs { font-size: .85em; color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stop { flex: none; cursor: pointer; padding: 3px 10px; border-radius: 4px; border: 1px solid var(--vscode-button-border, transparent);
+    background: var(--vscode-button-secondaryBackground, #3a3d41); color: var(--vscode-button-secondaryForeground, #fff); }
+  .stop:hover { background: var(--vscode-button-secondaryHoverBackground, #45494e); }
+  .stop:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   .limits { margin-top: 10px; display: grid; gap: 9px; }
   .limit-row { display: flex; justify-content: space-between; font-size: .9em; }
   .pct { font-variant-numeric: tabular-nums; }
@@ -547,6 +639,7 @@ function html() {
   }));
   const r = document.getElementById("refresh"); if (r) r.addEventListener("click", () => vscode.postMessage({ type: "refresh" }));
   const a = document.getElementById("add"); if (a) a.addEventListener("click", () => vscode.postMessage({ type: "add" }));
+  document.querySelectorAll(".stop").forEach((el) => el.addEventListener("click", () => vscode.postMessage({ type: "stop", pid: Number(el.dataset.pid) })));
 </script></body></html>`;
 }
 
@@ -588,6 +681,7 @@ class AccountsView {
       if (msg.type === "switch") switchTo(msg.name);
       else if (msg.type === "refresh") (state.data ? refreshUsage(true) : loadData());
       else if (msg.type === "add") addAccount();
+      else if (msg.type === "stop") stopSession(msg.pid);
     });
     webviewView.onDidChangeVisibility(() => { if (webviewView.visible) { state.lastJson = null; loadData(); } });
     webviewView.onDidDispose(() => { view = null; });
@@ -624,7 +718,7 @@ function activate(context) {
     { dispose: () => { clearInterval(pollTimer); clearInterval(refreshTimer); clearTimeout(startTimer); } }
   );
   updateStatus();
-  loadData();
+  loadData().then(() => setTimeout(noticeStaleHere, 3000));
   pollTimer = setInterval(loadData, POLL_MS);
   scheduleRefresh();
   // One fetch after start, so the limits are current after a switch. Late
