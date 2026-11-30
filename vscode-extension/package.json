@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "publisher": "miracckms",
   "license": "MIT",
   "engines": {

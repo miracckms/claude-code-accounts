@@ -13,6 +13,6 @@
   "config.refreshMinutes": "Fetch fresh usage for every account this often (0 turns it off). Each refresh starts Claude Code once per account for a few seconds.",
   "config.confirmBeforeSwitch": "Ask before switching. Switching reloads the window, which stops a Claude reply that is still running.",
   "config.aliases": "Short names per e-mail address, for example {\"me@gmail.com\": \"personal\"}.",
-  "config.language": "Language of the panel. Takes effect after a window reload.",
+  "config.language": "Language of the panel and its messages. Also switchable at the bottom of the panel; applies at once. Command names in the palette follow VS Code's display language.",
   "config.language.auto": "Follow VS Code's display language"
 }

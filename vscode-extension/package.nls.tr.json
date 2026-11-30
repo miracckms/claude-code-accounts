@@ -13,6 +13,6 @@
   "config.refreshMinutes": "Tüm hesapların limitlerini bu aralıkla yenile (0 kapatır). Her yenileme hesap başına birkaç saniyeliğine Claude Code başlatır.",
   "config.confirmBeforeSwitch": "Geçmeden önce sor. Geçiş pencereyi yeniden yükler ve devam eden bir Claude cevabını durdurur.",
   "config.aliases": "E-posta başına kısa ad, örneğin {\"ben@gmail.com\": \"kişisel\"}.",
-  "config.language": "Panelin dili. Pencere yeniden yüklenince geçerli olur.",
+  "config.language": "Panelin ve bildirimlerinin dili. Panelin altından da değiştirilebilir, anında uygulanır. Komut paletindeki komut adları VS Code'un arayüz dilini izler.",
   "config.language.auto": "VS Code'un arayüz dilini izle"
 }

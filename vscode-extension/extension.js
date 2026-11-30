@@ -86,6 +86,7 @@ const STRINGS = {
     stopFailed: "Could not stop it: {0}",
     staleNotice: "{0} Claude conversation(s) in this window still run as {1}. New messages there can go to that account.",
     show: "Show",
+    languageLabel: "Language",
   },
   tr: {
     loading: "Yükleniyor…",
@@ -157,18 +158,22 @@ const STRINGS = {
     stopFailed: "Durdurulamadı: {0}",
     staleNotice: "Bu penceredeki {0} Claude konuşması hâlâ {1} hesabıyla çalışıyor. Oradaki yeni mesajlar o hesaba gidebilir.",
     show: "Göster",
+    languageLabel: "Dil",
   },
 };
 
-const LANG = (() => {
+// Read on every use, so a change from the panel's language switch applies at once.
+function lang() {
   const chosen = vscode.workspace.getConfiguration("claudeAccounts").get("language");
   if (chosen === "tr" || chosen === "en") return chosen;
   return (vscode.env.language || "en").toLowerCase().startsWith("tr") ? "tr" : "en";
-})();
-const LOCALE = LANG === "tr" ? "tr-TR" : undefined;
+}
+function locale() {
+  return lang() === "tr" ? "tr-TR" : "en-US";
+}
 
 function t(key, ...args) {
-  const s = STRINGS[LANG][key] ?? STRINGS.en[key] ?? key;
+  const s = STRINGS[lang()][key] ?? STRINGS.en[key] ?? key;
   return s.replace(/\{(\d)\}/g, (_, i) => String(args[Number(i)] ?? ""));
 }
 
@@ -306,7 +311,7 @@ function resetText(iso) {
   if (!iso) return "";
   const when = new Date(iso);
   if (isNaN(when)) return "";
-  const fmt = new Intl.DateTimeFormat(LOCALE, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(when);
+  const fmt = new Intl.DateTimeFormat(locale(), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).format(when);
   const diff = when - Date.now();
   return diff > 0 ? t("resetsIn", rel(diff), fmt) : t("wasReset", fmt);
 }
@@ -557,10 +562,16 @@ function html() {
       ${staleHtml()}
       ${data.accounts.map((a) => cardHtml(a, rec)).join("")}
       <button class="add" id="add">${t("add")}</button>
-      <p class="hint muted">${t("hint")}</p>`;
+      <p class="hint muted">${t("hint")}</p>
+      <div class="lang" role="group" aria-label="${t("languageLabel")}">
+        <span class="muted">${t("languageLabel")}:</span>
+        <button class="link lang-btn" data-lang="tr" aria-pressed="${lang() === "tr"}">Türkçe</button>
+        <span class="muted" aria-hidden="true">·</span>
+        <button class="link lang-btn" data-lang="en" aria-pressed="${lang() === "en"}">English</button>
+      </div>`;
   }
 
-  return `<!doctype html><html lang="${LANG}"><head><meta charset="utf-8">
+  return `<!doctype html><html lang="${lang()}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
@@ -624,6 +635,9 @@ function html() {
     border: 1px dashed var(--vscode-widget-border, var(--vscode-panel-border)); color: var(--vscode-descriptionForeground); }
   .add:hover { color: var(--vscode-foreground); border-color: var(--vscode-focusBorder); }
   .hint { font-size: .82em; margin: 12px 2px 0; line-height: 1.45; }
+  .lang { display: flex; align-items: center; gap: 4px; margin: 10px 2px 0; font-size: .85em; }
+  .lang-btn { padding: 1px 3px; }
+  .lang-btn[aria-pressed="true"] { color: var(--vscode-foreground); font-weight: 600; cursor: default; text-decoration: none; }
   .empty { padding: 12px 4px; line-height: 1.45; overflow-wrap: anywhere; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style></head><body>${body}
@@ -631,7 +645,7 @@ function html() {
   const vscode = acquireVsCodeApi();
   // Keep "updated 3 min ago" and "resets in 2 h" current between renders.
   const S = ${JSON.stringify(Object.fromEntries(["updated", "ago", "never", "resetsIn", "wasReset", "unitMin", "unitH", "unitD", "aMoment"].map((k) => [k, t(k, "{0}", "{1}")])))};
-  const LOCALE = ${JSON.stringify(LOCALE || null)};
+  const LOCALE = ${JSON.stringify(locale())};
   // No regex here: this script sits in a template literal, which drops backslashes.
   const fill = (s, ...a) => a.reduce((acc, v, i) => acc.split("{" + i + "}").join(String(v)), s);
   function rel(ms) {
@@ -662,6 +676,9 @@ function html() {
   }));
   const r = document.getElementById("refresh"); if (r) r.addEventListener("click", () => vscode.postMessage({ type: "refresh" }));
   const a = document.getElementById("add"); if (a) a.addEventListener("click", () => vscode.postMessage({ type: "add" }));
+  document.querySelectorAll(".lang-btn").forEach((el) => el.addEventListener("click", () => {
+    if (el.getAttribute("aria-pressed") !== "true") vscode.postMessage({ type: "lang", value: el.dataset.lang });
+  }));
   document.querySelectorAll(".stop").forEach((el) => el.addEventListener("click", () => vscode.postMessage({ type: "stop", pid: Number(el.dataset.pid) })));
 </script></body></html>`;
 }
@@ -705,6 +722,8 @@ class AccountsView {
       else if (msg.type === "refresh") (state.data ? refreshUsage(true) : loadData());
       else if (msg.type === "add") addAccount();
       else if (msg.type === "stop") stopSession(msg.pid);
+      else if (msg.type === "lang") vscode.workspace.getConfiguration("claudeAccounts")
+        .update("language", msg.value, vscode.ConfigurationTarget.Global);
     });
     webviewView.onDidChangeVisibility(() => { if (webviewView.visible) { state.lastJson = null; loadData(); } });
     webviewView.onDidDispose(() => { view = null; });
@@ -736,7 +755,10 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("claudeCode.environmentVariables") && !switchingHere) onAccountChangedElsewhere();
       if (e.affectsConfiguration("claudeAccounts.refreshMinutes")) scheduleRefresh();
-      if (e.affectsConfiguration("claudeAccounts.aliases")) render();
+      if (e.affectsConfiguration("claudeAccounts.aliases") || e.affectsConfiguration("claudeAccounts.language")) {
+        if (statusItem) statusItem.name = t("statusTitle");
+        render();
+      }
     }),
     { dispose: () => { clearInterval(pollTimer); clearInterval(refreshTimer); clearTimeout(startTimer); } }
   );
