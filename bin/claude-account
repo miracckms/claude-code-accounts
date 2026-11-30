@@ -19,7 +19,9 @@ The account in ~/.claude itself is called "default".
   claude-account status               ask Claude Code who is signed in, per account
   claude-account json                 everything above as JSON (read by the extension)
   claude-account sessions [--json]    running Claude conversations, their account and jobs
-  claude-account stop <pid>           stop a conversation still running as another account
+  claude-account stop <pid> [--when-done]
+                                      stop a conversation still running as another
+                                      account, now or once its jobs have finished
   claude-account remove <email>       sign out and delete an account directory
 
 This script never reads or copies login credentials. It only creates
@@ -623,22 +625,40 @@ def _cwds(pids):
     return res
 
 
+WRAPPERS = {"command", "exec", "env", "nohup", "time", "caffeinate", "timeout", "nice"}
+RUNNERS = {"npm", "npx", "pnpm", "yarn", "bun"}
+INTERPRETERS = {"bash", "sh", "zsh", "python3", "python", "node", "deno", "ruby", "perl"}
+
+
 def _job_label(cmd):
+    """A short, readable name for a background job, or None for helpers."""
     tokens = cmd.split()
+    # Drop wrappers such as `command mvn ...` or `timeout 600 ./x.sh`.
+    while tokens and (os.path.basename(tokens[0]) in WRAPPERS or re.fullmatch(r"\d+[smh]?", tokens[0])):
+        tokens = tokens[1:]
     if not tokens:
         return None
     exe = os.path.basename(tokens[0])
     if NOT_A_JOB.match(exe) or MCP_HINT.search(cmd):
         return None
-    if exe in ("bash", "sh", "zsh", "python3", "python", "node", "npm", "npx") and len(tokens) > 1:
-        rest = [t for t in tokens[1:] if not t.startswith("-")]
-        if exe in ("npm", "npx") and rest[:1] == ["exec"]:
+    if exe in INTERPRETERS and "-c" in tokens[1:3]:
+        # `zsh -c "command mvn ..."`: name what the shell runs.
+        inner = " ".join(tokens[tokens.index("-c") + 1:]).strip("'\"")
+        return _job_label(inner) if inner else None
+    rest = [t for t in tokens[1:] if not t.startswith("-")]
+    if exe in RUNNERS:
+        if rest[:1] == ["exec"]:
             rest = rest[1:]
-        if rest:
-            name = os.path.basename(rest[0])
-            # "nuxi dev", "vite build": keep a short subcommand, never a path.
-            sub = rest[1] if len(rest) > 1 and re.fullmatch(r"[a-z][a-z:-]{1,15}", rest[1]) else ""
-            return f"{name} {sub}".strip() if not name.endswith((".sh", ".py", ".mjs", ".js", ".ts")) else name
+        if rest[:1] == ["run"] and len(rest) > 1:
+            return f"{exe} run {rest[1]}"
+        return " ".join([os.path.basename(rest[0])] + rest[1:2]) if rest else exe
+    if exe in INTERPRETERS and rest:
+        if os.path.basename(rest[0]) in WRAPPERS:  # `sh /usr/bin/command mvn ...`
+            return _job_label(" ".join(rest[1:]))
+        name = os.path.basename(rest[0])
+        # "nuxi dev", "vite build": keep a short subcommand, never a path.
+        sub = rest[1] if len(rest) > 1 and re.fullmatch(r"[a-z][a-z:-]{1,15}", rest[1]) else ""
+        return name if name.endswith((".sh", ".py", ".mjs", ".js", ".ts")) or not sub else f"{name} {sub}"
     return exe
 
 
@@ -685,8 +705,10 @@ def find_sessions():
         found.append({"pid": pid, "ppid": ppid, "account": account,
                       "orphaned": ppid == 1, "jobs": _jobs_under(pid, table, children)})
     cwds = _cwds([s["pid"] for s in found])
+    pending = scheduled_stops()
     for s in found:
         s["cwd"] = cwds.get(s["pid"])
+        s["stopScheduled"] = s["pid"] in pending
     return sorted(found, key=lambda s: s["pid"])
 
 
@@ -703,7 +725,8 @@ def cmd_sessions(args):
         mark = "  " if s["account"] == current else "! "
         where = s["cwd"] or "?"
         jobs = ", ".join(s["jobs"]) or "-"
-        print(f"{mark}pid {s['pid']:<7} {s['account']:<34} {where}   jobs: {jobs}")
+        note = "   (stops when its jobs are done)" if s["stopScheduled"] else ""
+        print(f"{mark}pid {s['pid']:<7} {s['account']:<34} {where}   jobs: {jobs}{note}")
     stale = [s for s in sessions if s["account"] != current]
     if stale:
         print(f"\n! = still running as another account than the one VS Code uses ({current}).")
@@ -711,25 +734,98 @@ def cmd_sessions(args):
         print("  Stop one when its jobs are done:  claude-account stop <pid>")
 
 
+PENDING_DIR = os.path.join(ACCOUNTS_ROOT, ".stop-pending")
+
+
+def _start_time(pid):
+    """Process start time as ps prints it, to tell a reused pid apart."""
+    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return out or None
+
+
+def _pending_path(pid, started):
+    return os.path.join(PENDING_DIR, f"{pid}-{re.sub(r'[^0-9A-Za-z]', '', started or '')}")
+
+
+def scheduled_stops():
+    """pids that have a stop waiting for their jobs to finish."""
+    res = set()
+    if os.path.isdir(PENDING_DIR):
+        for n in os.listdir(PENDING_DIR):
+            pid = n.split("-", 1)[0]
+            if pid.isdigit() and _pending_path(int(pid), _start_time(int(pid))) == os.path.join(PENDING_DIR, n):
+                res.add(int(pid))
+            else:
+                try:
+                    os.unlink(os.path.join(PENDING_DIR, n))  # that process is gone
+                except OSError:
+                    pass
+    return res
+
+
 def cmd_stop(args):
+    when_done = "--when-done" in args
+    args = [a for a in args if a != "--when-done"]
     if not args or not all(a.isdigit() for a in args):
-        die("usage: claude-account stop <pid> [<pid>...]")
+        die("usage: claude-account stop <pid> [<pid>...] [--when-done]")
     known = {s["pid"]: s for s in find_sessions()}
     for a in args:
-        pid = int(a)
-        if pid not in known:
-            raise UserError(f"{pid} is not a running Claude session; nothing stopped")
+        if int(a) not in known:
+            raise UserError(f"{a} is not a running Claude session; nothing stopped")
     for a in args:
         pid = int(a)
-        os.kill(pid, 15)  # SIGTERM: Claude Code saves the conversation and exits
         jobs = known[pid]["jobs"]
+        if when_done and jobs:
+            started = _start_time(pid)
+            os.makedirs(PENDING_DIR, mode=0o700, exist_ok=True)
+            open(_pending_path(pid, started), "w").close()
+            # A detached waiter: it outlives this command, the terminal and a
+            # VS Code reload, and stops the conversation once its jobs end.
+            subprocess.Popen(
+                [sys.executable, "-I", os.path.abspath(__file__), "_wait-and-stop", str(pid), started or ""],
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            print(f"will stop {pid} when its jobs are done: {', '.join(jobs)}")
+            continue
+        os.kill(pid, 15)  # SIGTERM: Claude Code saves the conversation and exits
         print(f"stopped {pid}" + (f" (its jobs end too: {', '.join(jobs)})" if jobs else ""))
+
+
+def cmd_wait_and_stop(args):
+    """Internal: poll a conversation until it has no jobs twice in a row, then stop it."""
+    pid, started = int(args[0]), args[1] if len(args) > 1 else ""
+    poll = float(os.environ.get("CA_STOP_POLL_SECONDS", "15"))
+    marker = _pending_path(pid, started)
+    log = os.path.join(ACCOUNTS_ROOT, ".stop.log")
+    idle = 0
+    deadline = time.time() + 24 * 3600
+    try:
+        while time.time() < deadline:
+            if (_start_time(pid) or "") != started or not os.path.exists(marker):
+                return  # the process ended on its own, or the stop was cancelled
+            table = _ps_table()
+            children = {}
+            for p, (pp, _) in table.items():
+                children.setdefault(pp, []).append(p)
+            idle = idle + 1 if not _jobs_under(pid, table, children) else 0
+            if idle >= 2:
+                os.kill(pid, 15)
+                with open(log, "a") as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} stopped {pid} after its jobs finished\n")
+                return
+            time.sleep(poll)
+    finally:
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
 
 
 COMMANDS = {
     "json": cmd_json,
     "sessions": cmd_sessions,
     "stop": cmd_stop,
+    "_wait-and-stop": cmd_wait_and_stop,
     "refresh": cmd_refresh,
     "list": cmd_list,
     "add": cmd_add,

@@ -76,6 +76,10 @@ const STRINGS = {
     staleText: "Claude keeps a conversation's process alive while its background jobs run, even after a reload, so messages in that tab can still go to the old account. Stop it once its jobs are done.",
     staleNoJobs: "no background jobs",
     stopBtn: "Stop",
+    stopNow: "Stop now",
+    stopWhenDone: "Stop when jobs are done",
+    stopScheduled: "Stops when its jobs are done",
+    scheduled: "Scheduled. It stops by itself once these jobs finish: {0}.",
     stopConfirm: "Stop the Claude conversation in {0}? It runs as {1}.",
     stopConfirmJobs: "These jobs stop with it: {0}.",
     stopped: "Stopped. Your next message in that tab continues as {0}.",
@@ -143,6 +147,10 @@ const STRINGS = {
     staleText: "Claude, arka planda işi süren bir konuşmanın sürecini pencere yenilense de kapatmıyor. Bu yüzden o sekmedeki mesajlar eski hesaba gidebilir. İşleri bitince durdur.",
     staleNoJobs: "arka plan işi yok",
     stopBtn: "Durdur",
+    stopNow: "Şimdi durdur",
+    stopWhenDone: "İşler bitince durdur",
+    stopScheduled: "İşler bitince duracak",
+    scheduled: "Zamanlandı. Şu işler bitince kendiliğinden duracak: {0}.",
     stopConfirm: "{0} klasöründeki Claude konuşması durdurulsun mu? {1} hesabıyla çalışıyor.",
     stopConfirmJobs: "Bunlar da durur: {0}.",
     stopped: "Durduruldu. O sekmeye yazacağın sonraki mesaj {0} hesabıyla devam eder.",
@@ -353,13 +361,20 @@ async function stopSession(pid) {
   const s = (state.sessions || []).find((x) => x.pid === pid);
   if (!s) return;
   const detail = s.jobs.length ? t("stopConfirmJobs", s.jobs.join(", ")) : t("staleNoJobs");
-  const ok = await vscode.window.showWarningMessage(
-    t("stopConfirm", folderName(s.cwd), aliasOfName(s.account)), { modal: true, detail }, t("stopBtn"));
-  if (!ok) return;
+  // With jobs running, the safe default is to wait for them.
+  const buttons = s.jobs.length ? [t("stopWhenDone"), t("stopNow")] : [t("stopBtn")];
+  const pick = await vscode.window.showWarningMessage(
+    t("stopConfirm", folderName(s.cwd), aliasOfName(s.account)), { modal: true, detail }, ...buttons);
+  if (!pick) return;
   try {
-    await runCli(["stop", String(pid)]);
-    const cur = state.data && state.data.accounts.find((a) => a.isCurrent);
-    vscode.window.showInformationMessage(t("stopped", cur ? alias(cur) : "?"));
+    if (pick === t("stopWhenDone")) {
+      await runCli(["stop", String(pid), "--when-done"]);
+      vscode.window.showInformationMessage(t("scheduled", s.jobs.join(", ")));
+    } else {
+      await runCli(["stop", String(pid)]);
+      const cur = state.data && state.data.accounts.find((a) => a.isCurrent);
+      vscode.window.showInformationMessage(t("stopped", cur ? alias(cur) : "?"));
+    }
   } catch (e) {
     vscode.window.showErrorMessage(t("stopFailed", e.message));
   }
@@ -508,7 +523,9 @@ function staleHtml() {
   const rows = stale.map((s) => `<div class="stale-row">
       <div class="stale-info"><div class="stale-where">${esc(folderName(s.cwd))} · ${esc(aliasOfName(s.account))}</div>
       <div class="stale-jobs">${esc(s.jobs.length ? s.jobs.join(", ") : t("staleNoJobs"))}</div></div>
-      <button class="stop" data-pid="${s.pid}">${t("stopBtn")}</button>
+      ${s.stopScheduled
+        ? `<span class="scheduled">${t("stopScheduled")}</span>`
+        : `<button class="stop" data-pid="${s.pid}">${t("stopBtn")}</button>`}
     </div>`).join("");
   return `<div class="warn-box stale"><div class="stale-title">${t("staleTitle")}</div>
     <div class="stale-text">${t("staleText")}</div>${rows}</div>`;
@@ -586,6 +603,7 @@ function html() {
   .stop { flex: none; cursor: pointer; padding: 3px 10px; border-radius: 4px; border: 1px solid var(--vscode-button-border, transparent);
     background: var(--vscode-button-secondaryBackground, #3a3d41); color: var(--vscode-button-secondaryForeground, #fff); }
   .stop:hover { background: var(--vscode-button-secondaryHoverBackground, #45494e); }
+  .scheduled { flex: none; font-size: .82em; color: var(--vscode-descriptionForeground); max-width: 45%; text-align: right; }
   .stop:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   .limits { margin-top: 10px; display: grid; gap: 9px; }
   .limit-row { display: flex; justify-content: space-between; font-size: .9em; }

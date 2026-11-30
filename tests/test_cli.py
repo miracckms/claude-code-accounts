@@ -336,6 +336,12 @@ class SessionsTest(unittest.TestCase):
         self.assertEqual(label("npm exec nuxi dev"), "nuxi dev")
         self.assertEqual(label("node /x/node_modules/.bin/vite build --mode prod"), "vite build")
         self.assertEqual(label("/usr/bin/java -classpath x Main"), "java")
+        self.assertEqual(label("npm run typecheck"), "npm run typecheck")
+        self.assertEqual(label("command mvn -q spring-boot:run"), "mvn")
+        self.assertEqual(label("timeout 600 ./scripts/heavy.sh"), "heavy.sh")
+        self.assertEqual(label("zsh -c command mvn -q spring-boot:run"), "mvn")
+        self.assertEqual(label("bash -c 'npm run build'"), "npm run build")
+        self.assertEqual(label("/bin/sh /usr/bin/command mvn -o -q test -Dtest=X"), "mvn")
         self.assertIsNone(label("sleep 10"))
         self.assertIsNone(label("npm exec @playwright/mcp@latest"))
         self.assertIsNone(label("node /x/desktop-commander/dist/index.js"))
@@ -353,6 +359,68 @@ class SessionsTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("not a running Claude session", r.stderr)
         shutil.rmtree(env["HOME"], ignore_errors=True)
+
+
+class StopTest(unittest.TestCase):
+    """A fake Claude conversation: a process whose name ends in
+    native-binary/claude, with a background job below it."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="claude-account-stop-")
+        nb = os.path.join(self.home, "native-binary")
+        os.makedirs(nb)
+        self.fake = os.path.join(nb, "claude")
+        self.job = os.path.join(self.home, "myjob.sh")
+        with open(self.job, "w") as f:
+            f.write("#!/bin/bash\nsleep 3\n")
+        os.chmod(self.job, 0o755)
+        self.env = dict(os.environ, HOME=self.home, CA_STOP_POLL_SECONDS="0.5")
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def start_fake(self, with_job):
+        body = (f"{self.job} & " if with_job else "") + "sleep 60; true"
+        # bash's exec -a sets the name ps shows, so it looks like Claude Code.
+        p = subprocess.Popen(["bash", "-c", f"exec -a {self.fake} bash -c '{body}'"], env=self.env)
+        self.procs.append(p)
+        time.sleep(0.5)
+        return p
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, CLI, *args], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def test_sessions_sees_the_fake_and_its_job(self):
+        p = self.start_fake(with_job=True)
+        data = json.loads(self.cli("sessions", "--json").stdout)
+        mine = [s for s in data["sessions"] if s["pid"] == p.pid]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["jobs"], ["myjob.sh"])
+
+    def test_stop_now(self):
+        p = self.start_fake(with_job=False)
+        r = self.cli("stop", str(p.pid))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p.wait(timeout=10)
+
+    def test_stop_when_done_waits_for_the_job(self):
+        p = self.start_fake(with_job=True)
+        r = self.cli("stop", str(p.pid), "--when-done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("when its jobs are done", r.stdout)
+        data = json.loads(self.cli("sessions", "--json").stdout)
+        self.assertTrue([s for s in data["sessions"] if s["pid"] == p.pid][0]["stopScheduled"])
+        time.sleep(1.5)
+        self.assertIsNone(p.poll(), "stopped while its job was still running")
+        p.wait(timeout=15)  # the job sleeps 3 s, then two idle polls
+        time.sleep(0.5)
+        pending = os.path.join(self.home, ".claude-accounts", ".stop-pending")
+        self.assertEqual(os.listdir(pending) if os.path.isdir(pending) else [], [])
 
 
 class JsoncTest(unittest.TestCase):
