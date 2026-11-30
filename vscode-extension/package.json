@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "miracckms",
   "license": "MIT",
   "engines": {
@@ -102,6 +102,21 @@
             "type": "string"
           },
           "description": "%config.aliases%"
+        },
+        "claudeAccounts.language": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "tr",
+            "en"
+          ],
+          "default": "auto",
+          "enumDescriptions": [
+            "%config.language.auto%",
+            "Türkçe",
+            "English"
+          ],
+          "description": "%config.language%"
         }
       }
     }

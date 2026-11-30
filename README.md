@@ -109,8 +109,7 @@ Then reload VS Code once (*Cmd/Ctrl+Shift+P > Developer: Reload Window*) and ope
 | `claudeAccounts.confirmBeforeSwitch` | `false` | Ask before switching (switching reloads the window). |
 | `claudeAccounts.aliases` | `{}` | Short names, for example `{"me@gmail.com": "personal"}`. By default the name comes from the domain. |
 | `claudeAccounts.cliPath` | `~/.local/bin/claude-account` | Where the CLI is. |
-
-The panel follows VS Code's display language: Turkish for `tr`, English otherwise.
+| `claudeAccounts.language` | `auto` | Panel language: `auto` follows VS Code's display language (Turkish for `tr`, English otherwise), or pick `tr` or `en`. |
 
 ## Good to know
 
@@ -184,4 +183,4 @@ claude-account login is@ornek.com
 
 Tarayıcın başka bir Claude hesabında açıksa, giriş sayfası hesap sormadan o hesabı onaylar. Açılan sekmeyi kapat ve terminalde yazan bağlantıyı gizli pencerede aç. Yanlış hesapla girilirse panel bunu "yanlış hesap" diye gösterir.
 
-Sonra VS Code'da *Cmd+Shift+P > Developer: Reload Window* çalıştır, soldaki **Claude hesapları** panelini aç ve geçmek istediğin hesaba tıkla. Panel, VS Code Türkçe ise Türkçe görünür.
+Sonra VS Code'da *Cmd+Shift+P > Developer: Reload Window* çalıştır, soldaki **Claude hesapları** panelini aç ve geçmek istediğin hesaba tıkla. Panel, VS Code Türkçe ise Türkçe görünür. VS Code İngilizce olsa da paneli Türkçe görmek için ayarlarda `claudeAccounts.language` değerini `tr` yap.

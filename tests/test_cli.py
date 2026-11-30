@@ -423,6 +423,17 @@ class StopTest(unittest.TestCase):
         self.assertEqual(os.listdir(pending) if os.path.isdir(pending) else [], [])
 
 
+class WebviewTest(unittest.TestCase):
+    def test_panel_script_has_no_backslashes(self):
+        """The panel's script is written inside a JavaScript template literal,
+        which drops backslashes: a regex like /\\{(\\d)\\}/ reached the panel as
+        /{(d)}/ and left "{0}" in every reset time."""
+        src = read(os.path.join(ROOT, "vscode-extension", "extension.js"))
+        start = src.index('<script nonce="${nonce}">')
+        end = src.index("</script>", start)
+        self.assertNotIn("\\", src[start:end])
+
+
 class JsoncTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

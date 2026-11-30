@@ -160,7 +160,11 @@ const STRINGS = {
   },
 };
 
-const LANG = (vscode.env.language || "en").toLowerCase().startsWith("tr") ? "tr" : "en";
+const LANG = (() => {
+  const chosen = vscode.workspace.getConfiguration("claudeAccounts").get("language");
+  if (chosen === "tr" || chosen === "en") return chosen;
+  return (vscode.env.language || "en").toLowerCase().startsWith("tr") ? "tr" : "en";
+})();
 const LOCALE = LANG === "tr" ? "tr-TR" : undefined;
 
 function t(key, ...args) {
@@ -628,7 +632,8 @@ function html() {
   // Keep "updated 3 min ago" and "resets in 2 h" current between renders.
   const S = ${JSON.stringify(Object.fromEntries(["updated", "ago", "never", "resetsIn", "wasReset", "unitMin", "unitH", "unitD", "aMoment"].map((k) => [k, t(k, "{0}", "{1}")])))};
   const LOCALE = ${JSON.stringify(LOCALE || null)};
-  const fill = (s, ...a) => s.replace(/\{(\d)\}/g, (_, i) => String(a[Number(i)] ?? ""));
+  // No regex here: this script sits in a template literal, which drops backslashes.
+  const fill = (s, ...a) => a.reduce((acc, v, i) => acc.split("{" + i + "}").join(String(v)), s);
   function rel(ms) {
     const m = Math.round(Math.abs(ms) / 60000);
     if (m < 1) return S.aMoment;

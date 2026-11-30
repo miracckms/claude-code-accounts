@@ -12,5 +12,7 @@
   "config.cliPath": "claude-account komutunun yolu.",
   "config.refreshMinutes": "Tüm hesapların limitlerini bu aralıkla yenile (0 kapatır). Her yenileme hesap başına birkaç saniyeliğine Claude Code başlatır.",
   "config.confirmBeforeSwitch": "Geçmeden önce sor. Geçiş pencereyi yeniden yükler ve devam eden bir Claude cevabını durdurur.",
-  "config.aliases": "E-posta başına kısa ad, örneğin {\"ben@gmail.com\": \"kişisel\"}."
+  "config.aliases": "E-posta başına kısa ad, örneğin {\"ben@gmail.com\": \"kişisel\"}.",
+  "config.language": "Panelin dili. Pencere yeniden yüklenince geçerli olur.",
+  "config.language.auto": "VS Code'un arayüz dilini izle"
 }

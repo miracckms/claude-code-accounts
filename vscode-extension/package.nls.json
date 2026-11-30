@@ -12,5 +12,7 @@
   "config.cliPath": "Path to the claude-account command.",
   "config.refreshMinutes": "Fetch fresh usage for every account this often (0 turns it off). Each refresh starts Claude Code once per account for a few seconds.",
   "config.confirmBeforeSwitch": "Ask before switching. Switching reloads the window, which stops a Claude reply that is still running.",
-  "config.aliases": "Short names per e-mail address, for example {\"me@gmail.com\": \"personal\"}."
+  "config.aliases": "Short names per e-mail address, for example {\"me@gmail.com\": \"personal\"}.",
+  "config.language": "Language of the panel. Takes effect after a window reload.",
+  "config.language.auto": "Follow VS Code's display language"
 }
