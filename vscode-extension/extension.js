@@ -9,6 +9,9 @@ const path = require("path");
 const crypto = require("crypto");
 
 const ENV_NAME = "CLAUDE_CONFIG_DIR";
+// Claude Code ties a conversation to the account that started it, and refuses to
+// continue it as another account. This variable is its own switch to allow that.
+const CONTINUE_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
 const ACCOUNTS_ROOT = path.join(os.homedir(), ".claude-accounts");
 const POLL_MS = 60 * 1000; // re-read the cached usage (cheap, no network)
 const TERMINAL_NAME = "Claude account sign-in";
@@ -22,11 +25,15 @@ const STRINGS = {
     cliHint: "Install it with install.sh, or set claudeAccounts.cliPath in the settings.",
     refreshing: "Refreshing limits…",
     updated: "Updated {0}",
-    never: "never",
+    notYet: "Not updated yet",
     ago: "{0} ago",
     refresh: "Refresh",
     add: "+ Add account",
-    hint: "Switching reloads the window. Your session history is shared by every account, so you can pick up where you left off.",
+    hint: "Switching reloads the window, and your conversations continue where they were. Their earlier messages are then sent with the account you switched to. Background jobs Claude runs in this window end.",
+    hintCopies: "Switching reloads the window, and background jobs Claude runs in it end. Because claudeAccounts.continueConversations is off, newer versions of Claude continue a conversation from another account only as a copy. A copy sends the earlier messages too.",
+    continueReady: "Conversations from your other accounts now continue in the same tab, and their earlier messages are sent with the account in use. To turn that off: claudeAccounts.continueConversations. Reload this window once so that conversations already open can continue too. Background jobs Claude runs here end then.",
+    continueOff: "Newer versions of Claude no longer continue conversations from your other accounts directly. Those already open here still can, until this window reloads. Background jobs Claude runs here end then.",
+    saveFailed: "Could not save the setting: {0}",
     tagCurrent: "in use",
     tagBlocked: "limit reached",
     tagRec: "recommended",
@@ -53,11 +60,13 @@ const STRINGS = {
     notSignedIn: "{0} is not signed in yet.",
     wrongAccount: "{0} is signed in as {1}. Sign in again with the right account?",
     signIn: "Sign in",
-    confirmSwitch: "Switch to {0}? The window will reload.",
+    confirmSwitch: "Switch to {0}? The window reloads, and background jobs Claude runs in it end.",
+    confirmMessages: "Conversations you continue then send their earlier messages with that account.",
     confirmBtn: "Switch",
     switchFailed: "Could not switch account: {0}",
     refreshFailed: "Could not refresh limits: {0}",
-    pickPlaceholder: "Which Claude account?",
+    pickPlaceholder: "Which Claude account? The window reloads, and conversations continue with that account.",
+    pickPlaceholderCopies: "Which Claude account? The window reloads.",
     pickNoLimits: "no limit data",
     pickUsed: "{0}% used",
     pickBlocked: "{0}% used, limit reached",
@@ -70,10 +79,12 @@ const STRINGS = {
     statusClick: "Click to switch account",
     statusNoData: "no data",
     statusBlocked: " (limit reached)",
-    changedElsewhere: "The Claude account was switched to {0} in another window. Claude in this window still uses the old account until it reloads.",
+    switched: "The Claude account was switched to {0}. Conversations already open here stay on the old account until this window reloads, new ones use {0}. Background jobs Claude runs here end with the reload.",
+    switchedCopies: "The Claude account was switched to {0}, and new conversations use it. Those already open here stay on the old account until this window reloads. After that, newer versions of Claude continue them only as a copy. Background jobs Claude runs here end with the reload.",
     reloadNow: "Reload window",
     staleTitle: "Still running as another account",
-    staleText: "Claude keeps a conversation's process alive while its background jobs run, even after a reload, so messages in that tab can still go to the old account. Stop it once its jobs are done.",
+    staleText: "These conversations run on another account, so messages there go to that account. Most are in windows that have not reloaded since the switch.",
+    staleHow: "To bring one over, reload its window (this also ends the background jobs listed below), or stop it here once its jobs are done.",
     staleNoJobs: "no background jobs",
     stopBtn: "Stop",
     stopNow: "Stop now",
@@ -83,8 +94,9 @@ const STRINGS = {
     stopConfirm: "Stop the Claude conversation in {0}? It runs as {1}.",
     stopConfirmJobs: "These jobs stop with it: {0}.",
     stopped: "Stopped. Your next message in that tab continues as {0}.",
+    stoppedOnly: "Stopped.",
     stopFailed: "Could not stop it: {0}",
-    staleNotice: "{0} Claude conversation(s) in this window still run as {1}. New messages there can go to that account.",
+    staleNotice: "{0} Claude conversation(s) in this folder still run as {1}. New messages there go to that account.",
     show: "Show",
     languageLabel: "Language",
   },
@@ -94,11 +106,15 @@ const STRINGS = {
     cliHint: "install.sh ile kur ya da ayarlardan claudeAccounts.cliPath yolunu değiştir.",
     refreshing: "Limitler yenileniyor…",
     updated: "{0} güncellendi",
-    never: "hiç",
+    notYet: "Henüz güncellenmedi",
     ago: "{0} önce",
     refresh: "Yenile",
     add: "+ Hesap ekle",
-    hint: "Geçiş pencereyi yeniden yükler. Oturum geçmişin her hesapta ortak, kaldığın yerden devam edebilirsin.",
+    hint: "Geçiş pencereyi yeniden yükler ve konuşmaların kaldığı yerden devam eder. Önceki mesajlar da geçtiğin hesapla gönderilir. Claude'un bu pencerede arka planda çalıştırdığı işler durur.",
+    hintCopies: "Geçiş pencereyi yeniden yükler, Claude'un bu pencerede arka planda çalıştırdığı işler durur. claudeAccounts.continueConversations kapalı olduğu için Claude'un yeni sürümleri, başka hesapta başlayan bir konuşmaya yalnızca kopyasında devam eder. Kopya da önceki mesajları gönderir.",
+    continueReady: "Diğer hesaplarında başlattığın konuşmalar artık aynı sekmede devam eder, önceki mesajları da kullandığın hesapla gönderilir. Kapatmak için: claudeAccounts.continueConversations. Şu an açık olan konuşmalar için bu pencereyi bir kez yeniden yükle. O sırada Claude'un burada arka planda çalıştırdığı işler durur.",
+    continueOff: "Claude'un yeni sürümleri artık diğer hesaplarında başlayan konuşmalara doğrudan devam etmeyecek. Burada açık olanlar, bu pencere yeniden yüklenene kadar devam edebilir. Yenileyince Claude'un burada arka planda çalıştırdığı işler durur.",
+    saveFailed: "Ayar kaydedilemedi: {0}",
     tagCurrent: "kullanılıyor",
     tagBlocked: "limit doldu",
     tagRec: "önerilen",
@@ -125,11 +141,13 @@ const STRINGS = {
     notSignedIn: "{0} henüz giriş yapmamış.",
     wrongAccount: "{0} klasöründe {1} girişli. Doğru hesapla yeniden giriş yapılsın mı?",
     signIn: "Giriş yap",
-    confirmSwitch: "{0} hesabına geçilsin mi? Pencere yeniden yüklenecek.",
+    confirmSwitch: "{0} hesabına geçilsin mi? Pencere yeniden yüklenir ve Claude'un burada arka planda çalıştırdığı işler durur.",
+    confirmMessages: "Devam ettiğin konuşmaların önceki mesajları da o hesapla gönderilir.",
     confirmBtn: "Geç",
     switchFailed: "Hesap değiştirilemedi: {0}",
     refreshFailed: "Limitler yenilenemedi: {0}",
-    pickPlaceholder: "Hangi Claude hesabına geçilsin?",
+    pickPlaceholder: "Hangi Claude hesabına geçilsin? Pencere yeniden yüklenir, konuşmalar o hesapla devam eder.",
+    pickPlaceholderCopies: "Hangi Claude hesabına geçilsin? Pencere yeniden yüklenir.",
     pickNoLimits: "limit bilgisi yok",
     pickUsed: "%{0} dolu",
     pickBlocked: "%{0} dolu, limit doldu",
@@ -142,10 +160,12 @@ const STRINGS = {
     statusClick: "Tıkla ve hesap değiştir",
     statusNoData: "bilgi yok",
     statusBlocked: " (limit doldu)",
-    changedElsewhere: "Claude hesabı başka bir pencerede {0} olarak değiştirildi. Bu penceredeki Claude, yeniden yüklenene kadar eski hesabı kullanır.",
+    switched: "Claude hesabı {0} olarak değiştirildi. Burada açık olan konuşmalar, bu pencere yeniden yüklenene kadar eski hesapta kalır, yeni açılanlar {0} hesabını kullanır. Yenileyince Claude'un burada arka planda çalıştırdığı işler durur.",
+    switchedCopies: "Claude hesabı {0} olarak değiştirildi, yeni açılan konuşmalar bu hesabı kullanır. Burada açık olanlar, bu pencere yeniden yüklenene kadar eski hesapta kalır. Yenileyince Claude'un yeni sürümleri onlara yalnızca kopyasında devam eder, Claude'un burada arka planda çalıştırdığı işler de durur.",
     reloadNow: "Pencereyi yeniden yükle",
     staleTitle: "Hâlâ başka bir hesapla çalışıyor",
-    staleText: "Claude, arka planda işi süren bir konuşmanın sürecini pencere yenilense de kapatmıyor. Bu yüzden o sekmedeki mesajlar eski hesaba gidebilir. İşleri bitince durdur.",
+    staleText: "Bu konuşmalar başka bir hesapla çalışıyor, oradaki mesajlar o hesaba gider. Çoğu, geçişten sonra yeniden yüklenmemiş pencerelerdedir.",
+    staleHow: "Yeni hesaba almak için o pencereyi yeniden yükle (altta yazan arka plan işleri de durur) ya da işleri bitince buradan durdur.",
     staleNoJobs: "arka plan işi yok",
     stopBtn: "Durdur",
     stopNow: "Şimdi durdur",
@@ -155,8 +175,9 @@ const STRINGS = {
     stopConfirm: "{0} klasöründeki Claude konuşması durdurulsun mu? {1} hesabıyla çalışıyor.",
     stopConfirmJobs: "Bunlar da durur: {0}.",
     stopped: "Durduruldu. O sekmeye yazacağın sonraki mesaj {0} hesabıyla devam eder.",
+    stoppedOnly: "Durduruldu.",
     stopFailed: "Durdurulamadı: {0}",
-    staleNotice: "Bu penceredeki {0} Claude konuşması hâlâ {1} hesabıyla çalışıyor. Oradaki yeni mesajlar o hesaba gidebilir.",
+    staleNotice: "Bu klasördeki {0} Claude konuşması hâlâ {1} hesabıyla çalışıyor. Oradaki yeni mesajlar o hesaba gider.",
     show: "Göster",
     languageLabel: "Dil",
   },
@@ -184,8 +205,16 @@ let view = null;
 let statusItem = null;
 let pollTimer = null;
 let refreshTimer = null;
-let startTimer = null;
+const timers = [];
+let settled = false; // the Claude processes from before this window's start have ended by now
 let switchingHere = false; // this window changed the account and is about to reload
+
+function later(ms, run) {
+  timers.push(setTimeout(run, ms));
+}
+
+// A Claude process takes some seconds to end, after a reload as well as after a stop.
+const ENDING_MS = 15000;
 
 // ------------------------------------------------------------------ cli ---
 
@@ -212,19 +241,32 @@ function runCli(args, timeoutMs = 30000) {
   });
 }
 
+let loads = 0;
+let shownLoad = 0;
+
 async function loadData() {
+  const load = ++loads;
+  let out, data, error;
+  let sessionsOut = "";
+  let sessions = [];
   try {
-    const out = await runCli(["json"]);
-    let sessionsOut = "";
-    try { sessionsOut = await runCli(["sessions", "--json"]); } catch (_) { /* optional */ }
+    out = await runCli(["json"]);
+    data = JSON.parse(out);
+    try {
+      sessionsOut = await runCli(["sessions", "--json"]);
+      sessions = JSON.parse(sessionsOut).sessions;
+    } catch (_) { /* optional */ }
+  } catch (e) {
+    error = { message: e.message, missing: !!e.missing };
+  }
+  if (load < shownLoad) return; // a later one was faster: this one is out of date
+  shownLoad = load;
+  if (error) {
+    state.error = error;
+  } else {
     // Re-render only when something changed, so focus and scroll stay put.
     if (out + sessionsOut === state.lastJson && !state.error) return;
-    state.lastJson = out + sessionsOut;
-    state.data = JSON.parse(out);
-    try { state.sessions = sessionsOut ? JSON.parse(sessionsOut).sessions : []; } catch (_) { state.sessions = []; }
-    state.error = null;
-  } catch (e) {
-    state.error = { message: e.message, missing: !!e.missing };
+    Object.assign(state, { data, sessions, lastJson: out + sessionsOut, error: null });
   }
   render();
 }
@@ -248,10 +290,24 @@ async function refreshUsage(force = false) {
 
 // --------------------------------------------------------------- model ---
 
+function emailOf(acc) {
+  return acc.name === "default" ? acc.email || "default" : acc.name;
+}
+
 function alias(acc) {
   const aliases = vscode.workspace.getConfiguration("claudeAccounts").get("aliases") || {};
-  const email = acc.name === "default" ? acc.email || "default" : acc.name;
+  const email = emailOf(acc);
   if (aliases[email]) return aliases[email];
+  const short = domainName(email);
+  // Two accounts at one provider: only the whole address tells them apart.
+  const taken = ((state.data && state.data.accounts) || []).some((other) => {
+    const address = emailOf(other);
+    return address !== email && (aliases[address] || domainName(address)) === short;
+  });
+  return taken ? email : short;
+}
+
+function domainName(email) {
   const at = email.indexOf("@");
   if (at < 0) return email;
   // std.example.edu.tr -> example, gmail.com -> gmail
@@ -316,6 +372,89 @@ function resetText(iso) {
   return diff > 0 ? t("resetsIn", rel(diff), fmt) : t("wasReset", fmt);
 }
 
+// ------------------------------------------------------------- setting ---
+
+function claudeEnv() {
+  const env = vscode.workspace.getConfiguration("claudeCode").get("environmentVariables") || [];
+  // Claude's extension takes a list, and an object of names and values as well.
+  return Array.isArray(env) ? env : Object.entries(env).map(([name, value]) => ({ name, value: String(value ?? "") }));
+}
+
+function continuesConversations() {
+  return vscode.workspace.getConfiguration("claudeAccounts").get("continueConversations") !== false;
+}
+
+// What the setting gives to the Claude processes that start from now on.
+function claudeSetup() {
+  const env = claudeEnv();
+  const dir = env.find((e) => e && e.name === ENV_NAME);
+  return { dir: dir ? dir.value : "", continues: env.some((e) => e && e.name === CONTINUE_ENV) };
+}
+
+// dir: the account's folder, "" for the default account. Other variables stay as they are.
+function saveClaudeEnv(dir) {
+  const env = claudeEnv().filter((e) => e && e.name !== ENV_NAME && e.name !== CONTINUE_ENV);
+  if (dir) env.push({ name: ENV_NAME, value: dir });
+  // For the default account too: conversations started on another one continue there.
+  if (continuesConversations()) env.push({ name: CONTINUE_ENV, value: "1" });
+  return vscode.workspace.getConfiguration("claudeCode").update("environmentVariables", env, vscode.ConfigurationTarget.Global);
+}
+
+// Every switch saves the variable. This is for people who last switched with an
+// older version, and for a change of claudeAccounts.continueConversations.
+async function applyContinueSetting(justChanged = false) {
+  // In a remote window the setting belongs to the remote machine, which does not have these accounts.
+  if (vscode.env.remoteName) return;
+  const wanted = continuesConversations();
+  if (claudeSetup().continues === wanted) return;
+  if (wanted && !(state.data && state.data.accounts.length > 1)) return; // no other account to continue from
+  try {
+    await saveClaudeEnv(claudeSetup().dir);
+  } catch (e) {
+    // For example settings.json is open with unsaved changes. The next start tries again.
+    if (!justChanged) return;
+    await new Promise((resolve) => setTimeout(resolve, 1000)); // another window may be saving it right now
+    if (claudeSetup().continues !== continuesConversations()) vscode.window.showErrorMessage(t("saveFailed", e.message));
+  }
+}
+
+let startedWith = null; // what this window's Claude processes were started with
+let lastSetup = null;
+
+async function reloadIf(answer) {
+  if (await answer) vscode.commands.executeCommand("workbench.action.reloadWindow");
+}
+
+// The account in the setting has changed, and this window goes on without a reload.
+async function reportSwitch() {
+  const { dir } = claudeSetup();
+  // Back on the account this window started with: only a conversation opened here in
+  // between is on another one. Look when those of a window that reloads have ended.
+  const back = dir === startedWith.dir;
+  if (back) staleNoticeShown = false;
+  later(ENDING_MS, async () => {
+    await loadData();
+    if (back) noticeStaleHere();
+  });
+  state.lastJson = null;
+  await loadData();
+  if (back || claudeSetup().dir !== dir) return; // changed once more: that change reports itself
+  const text = t(continuesConversations() ? "switched" : "switchedCopies", aliasOfName(dir ? path.basename(dir) : "default"));
+  reloadIf(vscode.window.showWarningMessage(text, t("reloadNow")));
+}
+
+// Every VS Code window shares the setting, and running Claude processes keep
+// what they were started with. So say in each window when a reload is needed.
+async function onClaudeEnvChanged() {
+  const before = lastSetup;
+  lastSetup = claudeSetup();
+  if (lastSetup.dir !== before.dir) {
+    await reportSwitch();
+  } else if (lastSetup.continues !== before.continues) {
+    reloadIf(vscode.window.showInformationMessage(t(lastSetup.continues ? "continueReady" : "continueOff"), t("reloadNow")));
+  }
+}
+
 // -------------------------------------------------------------- switch ---
 
 async function switchTo(name) {
@@ -330,7 +469,8 @@ async function switchTo(name) {
     return;
   }
   if (vscode.workspace.getConfiguration("claudeAccounts").get("confirmBeforeSwitch")) {
-    const ok = await vscode.window.showInformationMessage(t("confirmSwitch", alias(acc)), { modal: true }, t("confirmBtn"));
+    const question = t("confirmSwitch", alias(acc)) + (continuesConversations() ? ` ${t("confirmMessages")}` : "");
+    const ok = await vscode.window.showInformationMessage(question, { modal: true }, t("confirmBtn"));
     if (!ok) return;
   }
 
@@ -338,12 +478,17 @@ async function switchTo(name) {
   render();
   try {
     await runCli(["use", name, "--no-vscode"]);
-    const claudeCfg = vscode.workspace.getConfiguration("claudeCode");
-    const env = (claudeCfg.get("environmentVariables") || []).filter((e) => e && e.name !== ENV_NAME);
-    if (name !== "default") env.push({ name: ENV_NAME, value: path.join(ACCOUNTS_ROOT, name) });
     switchingHere = true;
-    await claudeCfg.update("environmentVariables", env, vscode.ConfigurationTarget.Global);
+    await saveClaudeEnv(name === "default" ? "" : path.join(ACCOUNTS_ROOT, name));
     await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    // Still here after some seconds: the reload was cancelled, for example because of unsaved files.
+    later(10000, async () => {
+      switchingHere = false;
+      lastSetup = claudeSetup();
+      await reportSwitch();
+      state.switching = null;
+      render();
+    });
   } catch (e) {
     switchingHere = false;
     state.switching = null;
@@ -357,9 +502,11 @@ function aliasOfName(name) {
   return acc ? alias(acc) : name;
 }
 
+const stopped = new Set(); // told to end just now
+
 function staleSessions() {
   const cur = state.data && state.data.current;
-  return (state.sessions || []).filter((s) => cur && s.account !== cur);
+  return (state.sessions || []).filter((s) => cur && s.account !== cur && !stopped.has(s.pid));
 }
 
 function folderName(cwd) {
@@ -381,8 +528,10 @@ async function stopSession(pid) {
       vscode.window.showInformationMessage(t("scheduled", s.jobs.join(", ")));
     } else {
       await runCli(["stop", String(pid)]);
+      stopped.add(pid);
+      later(ENDING_MS, () => { stopped.delete(pid); state.lastJson = null; loadData(); }); // still there? then list it again
       const cur = state.data && state.data.accounts.find((a) => a.isCurrent);
-      vscode.window.showInformationMessage(t("stopped", cur ? alias(cur) : "?"));
+      vscode.window.showInformationMessage(continuesConversations() ? t("stopped", cur ? alias(cur) : "?") : t("stoppedOnly"));
     }
   } catch (e) {
     vscode.window.showErrorMessage(t("stopFailed", e.message));
@@ -391,39 +540,23 @@ async function stopSession(pid) {
   await loadData();
 }
 
-// Once per window start: point out conversations in this window's folders
-// that still run as an older account.
+// Once after the start, and after a switch away and back: point out conversations
+// in this window's folders that run as another account.
 let staleNoticeShown = false;
 async function noticeStaleHere() {
-  if (staleNoticeShown || !state.data) return;
-  const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
-  const here = staleSessions().filter((s) => s.cwd && folders.some((f) => s.cwd === f || s.cwd.startsWith(f + path.sep)));
+  if (staleNoticeShown || !state.data || state.error) return;
+  if (claudeSetup().dir !== startedWith.dir) return; // reportSwitch() has said it for all of them
+  // The same letters can be written in two ways ("ü", or "u" and two dots): compare one of them.
+  const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath.normalize());
+  const here = staleSessions().filter((s) => {
+    const cwd = (s.cwd || "").normalize();
+    return folders.some((f) => cwd === f || cwd.startsWith(f + path.sep));
+  });
   if (!here.length) return;
   staleNoticeShown = true;
-  const pick = await vscode.window.showWarningMessage(
-    t("staleNotice", here.length, aliasOfName(here[0].account)), t("show"));
+  const accounts = [...new Set(here.map((s) => aliasOfName(s.account)))].join(", ");
+  const pick = await vscode.window.showWarningMessage(t("staleNotice", here.length, accounts), t("show"));
   if (pick) vscode.commands.executeCommand("claudeAccounts.view.focus");
-}
-
-// The account setting is shared by every VS Code window. Claude sessions in a
-// window that was not reloaded keep running as the old account, so say so.
-function configuredDir() {
-  const env = vscode.workspace.getConfiguration("claudeCode").get("environmentVariables") || [];
-  const hit = env.find((e) => e && e.name === ENV_NAME);
-  return hit ? hit.value : "";
-}
-
-let knownDir = null; // the account folder this window's Claude was started with
-
-async function onAccountChangedElsewhere() {
-  if (configuredDir() === knownDir) return; // another variable changed, not the account
-  knownDir = configuredDir();
-  state.lastJson = null;
-  await loadData();
-  const cur = state.data && state.data.accounts.find((a) => a.isCurrent);
-  const pick = await vscode.window.showWarningMessage(
-    t("changedElsewhere", cur ? alias(cur) : "?"), t("reloadNow"));
-  if (pick) vscode.commands.executeCommand("workbench.action.reloadWindow");
 }
 
 async function switchNext() {
@@ -453,7 +586,7 @@ async function quickPick() {
       name: a.name,
     };
   });
-  const pick = await vscode.window.showQuickPick(items, { placeHolder: t("pickPlaceholder") });
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: t(continuesConversations() ? "pickPlaceholder" : "pickPlaceholderCopies") });
   if (pick) switchTo(pick.name);
 }
 
@@ -528,7 +661,7 @@ function cardHtml(acc, recName) {
 
 function staleHtml() {
   const stale = staleSessions();
-  if (!stale.length) return "";
+  if (!stale.length || !settled) return "";
   const rows = stale.map((s) => `<div class="stale-row">
       <div class="stale-info"><div class="stale-where">${esc(folderName(s.cwd))} · ${esc(aliasOfName(s.account))}</div>
       <div class="stale-jobs">${esc(s.jobs.length ? s.jobs.join(", ") : t("staleNoJobs"))}</div></div>
@@ -537,7 +670,7 @@ function staleHtml() {
         : `<button class="stop" data-pid="${s.pid}">${t("stopBtn")}</button>`}
     </div>`).join("");
   return `<div class="warn-box stale"><div class="stale-title">${t("staleTitle")}</div>
-    <div class="stale-text">${t("staleText")}</div>${rows}</div>`;
+    <div class="stale-text">${t("staleText")}${continuesConversations() ? ` ${t("staleHow")}` : ""}</div>${rows}</div>`;
 }
 
 function html() {
@@ -552,7 +685,7 @@ function html() {
   } else {
     const rec = recommended(data);
     const newest = Math.max(0, ...data.accounts.map((a) => (a.usage && a.usage.fetchedAt) || 0));
-    const updated = newest ? t("updated", t("ago", rel(Date.now() - newest))) : t("updated", t("never"));
+    const updated = newest ? t("updated", t("ago", rel(Date.now() - newest))) : t("notYet");
     body = `
       <div class="toolbar">
         <span class="muted" ${state.refreshing ? "" : `data-fetched="${newest}"`}>${state.refreshing ? t("refreshing") : esc(updated)}</span>
@@ -562,7 +695,7 @@ function html() {
       ${staleHtml()}
       ${data.accounts.map((a) => cardHtml(a, rec)).join("")}
       <button class="add" id="add">${t("add")}</button>
-      <p class="hint muted">${t("hint")}</p>
+      <p class="hint muted">${t(continuesConversations() ? "hint" : "hintCopies")}</p>
       <div class="lang" role="group" aria-label="${t("languageLabel")}">
         <span class="muted">${t("languageLabel")}:</span>
         <button class="link lang-btn" data-lang="tr" aria-pressed="${lang() === "tr"}">Türkçe</button>
@@ -596,7 +729,7 @@ function html() {
   .avatar { flex: none; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 600;
     background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
   .who { flex: 1; min-width: 0; }
-  .alias { font-weight: 600; }
+  .alias { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .email { font-size: .88em; color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .big { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 1.15em; }
   .big.crit { color: var(--vscode-errorForeground); }
@@ -644,7 +777,7 @@ function html() {
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   // Keep "updated 3 min ago" and "resets in 2 h" current between renders.
-  const S = ${JSON.stringify(Object.fromEntries(["updated", "ago", "never", "resetsIn", "wasReset", "unitMin", "unitH", "unitD", "aMoment"].map((k) => [k, t(k, "{0}", "{1}")])))};
+  const S = ${JSON.stringify(Object.fromEntries(["updated", "ago", "notYet", "resetsIn", "wasReset", "unitMin", "unitH", "unitD", "aMoment"].map((k) => [k, t(k, "{0}", "{1}")])))};
   const LOCALE = ${JSON.stringify(locale())};
   // No regex here: this script sits in a template literal, which drops backslashes.
   const fill = (s, ...a) => a.reduce((acc, v, i) => acc.split("{" + i + "}").join(String(v)), s);
@@ -660,7 +793,7 @@ function html() {
   function tick() {
     document.querySelectorAll("[data-fetched]").forEach((el) => {
       const ms = Number(el.dataset.fetched);
-      el.textContent = fill(S.updated, ms ? fill(S.ago, rel(Date.now() - ms)) : S.never);
+      el.textContent = ms ? fill(S.updated, fill(S.ago, rel(Date.now() - ms))) : S.notYet;
     });
     document.querySelectorAll("[data-reset]").forEach((el) => {
       const when = new Date(el.dataset.reset);
@@ -740,7 +873,7 @@ function scheduleRefresh() {
 }
 
 function activate(context) {
-  knownDir = configuredDir();
+  startedWith = lastSetup = claudeSetup();
   statusItem = vscode.window.createStatusBarItem("claudeAccounts.status", vscode.StatusBarAlignment.Right, 100);
   statusItem.name = t("statusTitle");
   statusItem.command = "claudeAccounts.switch";
@@ -753,22 +886,30 @@ function activate(context) {
     vscode.commands.registerCommand("claudeAccounts.add", addAccount),
     vscode.window.onDidCloseTerminal((term) => { if (term.name === TERMINAL_NAME) { state.lastJson = null; loadData(); } }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("claudeCode.environmentVariables") && !switchingHere) onAccountChangedElsewhere();
+      if (e.affectsConfiguration("claudeCode.environmentVariables") && !switchingHere) onClaudeEnvChanged();
       if (e.affectsConfiguration("claudeAccounts.refreshMinutes")) scheduleRefresh();
-      if (e.affectsConfiguration("claudeAccounts.aliases") || e.affectsConfiguration("claudeAccounts.language")) {
+      if (e.affectsConfiguration("claudeAccounts.continueConversations")) applyContinueSetting(true);
+      if (["aliases", "language", "continueConversations"].some((k) => e.affectsConfiguration(`claudeAccounts.${k}`))) {
         if (statusItem) statusItem.name = t("statusTitle");
         render();
       }
     }),
-    { dispose: () => { clearInterval(pollTimer); clearInterval(refreshTimer); clearTimeout(startTimer); } }
+    { dispose: () => { clearInterval(pollTimer); clearInterval(refreshTimer); timers.forEach((timer) => clearTimeout(timer)); } }
   );
   updateStatus();
-  loadData().then(() => setTimeout(noticeStaleHere, 3000));
+  loadData().then(() => applyContinueSetting());
+  // Show and report only the conversations that are left once the reload has settled.
+  later(ENDING_MS, async () => {
+    settled = true;
+    state.lastJson = null;
+    await loadData();
+    noticeStaleHere();
+  });
   pollTimer = setInterval(loadData, POLL_MS);
   scheduleRefresh();
   // One fetch after start, so the limits are current after a switch. Late
   // enough that the Claude session this window starts has settled first.
-  startTimer = setTimeout(() => refreshUsage(false), 45000);
+  later(45000, () => refreshUsage(false));
 }
 
 function deactivate() {}

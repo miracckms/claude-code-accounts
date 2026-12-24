@@ -61,7 +61,9 @@ Left in place on purpose:
                           Sign each out first:  CLAUDE_CONFIG_DIR=~/.claude-accounts/<email> claude auth logout
                           then delete the folder.
   VS Code setting         claudeCode.environmentVariables may still point at an account folder.
-                          Remove the CLAUDE_CONFIG_DIR entry to go back to your default account.
+                          Remove the CLAUDE_CONFIG_DIR entry to go back to your default account,
+                          and CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG to have Claude refuse again to
+                          continue a conversation that another account started.
 EOF
     exit 0
 fi
@@ -103,12 +105,13 @@ esac
 
 if [ "$WITH_EXT" = 1 ]; then
     step "Installing the VS Code extension"
+    VSIX="$(python3 "$REPO/vscode-extension/build-vsix.py")"
     CODE="$(find_code)"
     if [ -z "$CODE" ]; then
         warn "VS Code's 'code' command was not found. Skipping the extension."
-        warn "Install it later from the .vsix: VS Code > Extensions > ... > Install from VSIX."
+        warn "Install it later: VS Code > Extensions > ... > Install from VSIX, and pick"
+        warn "  $VSIX"
     else
-        VSIX="$(python3 "$REPO/vscode-extension/build-vsix.py")"
         "$CODE" --install-extension "$VSIX" --force >/dev/null 2>&1 \
             && echo "  installed $(basename "$VSIX")" \
             || die "could not install $VSIX"

@@ -11,7 +11,8 @@
   "config.title": "Claude accounts",
   "config.cliPath": "Path to the claude-account command.",
   "config.refreshMinutes": "Fetch fresh usage for every account this often (0 turns it off). Each refresh starts Claude Code once per account for a few seconds.",
-  "config.confirmBeforeSwitch": "Ask before switching. Switching reloads the window, which stops a Claude reply that is still running.",
+  "config.confirmBeforeSwitch": "Ask before switching. Switching reloads the window, which interrupts a Claude reply and ends background jobs that are still running there.",
+  "config.continueConversations": "Continue the same conversations after a switch, including those started on another account. Their earlier messages are then sent with the account you switched to, and if it belongs to an organization, its admins may be able to read them. When off, newer versions of Claude refuse such a conversation and offer a copy, which sends the earlier messages too. Counts for conversations opened afterwards: reload open windows once.",
   "config.aliases": "Short names per e-mail address, for example {\"me@gmail.com\": \"personal\"}.",
   "config.language": "Language of the panel and its messages. Also switchable at the bottom of the panel; applies at once. Command names in the palette follow VS Code's display language.",
   "config.language.auto": "Follow VS Code's display language"

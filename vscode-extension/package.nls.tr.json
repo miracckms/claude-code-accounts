@@ -11,7 +11,8 @@
   "config.title": "Claude hesapları",
   "config.cliPath": "claude-account komutunun yolu.",
   "config.refreshMinutes": "Tüm hesapların limitlerini bu aralıkla yenile (0 kapatır). Her yenileme hesap başına birkaç saniyeliğine Claude Code başlatır.",
-  "config.confirmBeforeSwitch": "Geçmeden önce sor. Geçiş pencereyi yeniden yükler ve devam eden bir Claude cevabını durdurur.",
+  "config.confirmBeforeSwitch": "Geçmeden önce sor. Geçiş pencereyi yeniden yükler, bu da Claude'un o sırada yazdığı cevabı yarıda keser ve o pencerede arka planda çalıştırdığı işleri durdurur.",
+  "config.continueConversations": "Hesap değiştirince, başka hesapta başlamış olanlar da dahil aynı konuşmalara devam et. Önceki mesajlar da geçtiğin hesapla gönderilir, o hesap bir kuruluşa aitse yöneticileri bunları okuyabilir. Kapalıyken Claude'un yeni sürümleri böyle bir konuşmayı reddeder ve kopyasını önerir, kopya da önceki mesajları gönderir. Sonradan açılan konuşmalar için geçerlidir: açık pencereleri bir kez yeniden yükle.",
   "config.aliases": "E-posta başına kısa ad, örneğin {\"ben@gmail.com\": \"kişisel\"}.",
   "config.language": "Panelin ve bildirimlerinin dili. Panelin altından da değiştirilebilir, anında uygulanır. Komut paletindeki komut adları VS Code'un arayüz dilini izler.",
   "config.language.auto": "VS Code'un arayüz dilini izle"

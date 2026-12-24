@@ -7,6 +7,11 @@ directory. Everything else (transcripts, history, CLAUDE.md, skills, plugins,
 settings) is a symlink back into ~/.claude, so every account sees the same
 sessions and you can continue where the previous account ran out.
 
+A conversation that another account started continues on the account you use, and
+its earlier messages are then sent with that account. With
+claudeAccounts.continueConversations set to false in VS Code's settings, newer
+versions of Claude Code refuse that instead, also for "run".
+
 The account in ~/.claude itself is called "default".
 
   claude-account list                 accounts, and which one VS Code uses
@@ -14,25 +19,28 @@ The account in ~/.claude itself is called "default".
   claude-account login <email>        sign that account in (once, in a terminal)
   claude-account use <email|default>  point VS Code at that account
   claude-account next                 switch VS Code to the next account
-  claude-account run <email> [args]   run the claude CLI as that account
+  claude-account run <email|default> [claude arguments]
+                                      run the claude CLI as that account
   claude-account refresh [--force]    fetch usage limits for every signed-in account
   claude-account status               ask Claude Code who is signed in, per account
   claude-account json                 everything above as JSON (read by the extension)
-  claude-account sessions [--json]    running Claude conversations, their account and jobs
+  claude-account sessions [--json]    conversations running in VS Code, their account and jobs
   claude-account stop <pid> [--when-done]
                                       stop a conversation still running as another
                                       account, now or once its jobs have finished
   claude-account remove <email>       sign out and delete an account directory
 
 This script never reads or copies login credentials. It only creates
-directories and symlinks, copies your MCP server list, and edits one VS Code
-setting (claudeCode.environmentVariables).
+directories and symlinks, copies your MCP server list and Claude Code's notes on
+running sessions, and edits one VS Code setting (claudeCode.environmentVariables).
 """
 
+import glob
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -49,6 +57,10 @@ else:
     )
 SETTING_KEY = "claudeCode.environmentVariables"
 ENV_NAME = "CLAUDE_CONFIG_DIR"
+# Claude Code ties a conversation to the account that started it, and refuses to
+# continue it as another account. This variable is its own switch to allow that.
+CONTINUE_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+CONTINUE_SETTING = "claudeAccounts.continueConversations"  # on unless set to false
 
 # Entries of ~/.claude that stay separate per account. Everything else is shared.
 PER_ACCOUNT = {
@@ -58,10 +70,20 @@ PER_ACCOUNT = {
     "cache",
     "telemetry",
     "statsig",
-    "sessions",  # per-process keys of running sessions
+    "sessions",  # notes and keys of running sessions, see share_running_sessions
     "mcp-needs-auth-cache.json",
     ".DS_Store",
 }
+
+# Never shared either: names with a leading dot (parts of the login, Claude Code's own
+# marks), and any lock or half-written file. A link to a lock is still there when the
+# lock is gone, and that account could never take it again, to renew its login say.
+LOCK_OR_TEMP = re.compile(r"\.(lock|tmp)\b")
+
+
+def is_shared(entry):
+    return entry not in PER_ACCOUNT and not entry.startswith(".") and not LOCK_OR_TEMP.search(entry)
+
 
 # Shared directories that may not exist yet. Created in ~/.claude up front so
 # that an account never ends up with a private copy of one.
@@ -102,19 +124,27 @@ def account_dir(name):
 def list_accounts():
     if not os.path.isdir(ACCOUNTS_ROOT):
         return []
+    # While Claude Code renews a login it keeps a folder <account>.lock next to the
+    # account's own. Not an account, and with a file in it the lock could not go again.
     return sorted(
         n for n in os.listdir(ACCOUNTS_ROOT)
-        if not n.startswith(".") and os.path.isdir(account_dir(n))
+        if not n.startswith(".") and not n.endswith(".lock") and os.path.isdir(account_dir(n))
     )
 
 
 def resolve(name):
-    """Return 'default' or an existing account name (case-insensitive)."""
+    """Return 'default' or an existing account name (case-insensitive).
+
+    The address that the default account is signed in with also means 'default'.
+    """
     if name.lower() == "default":
         return "default"
     for n in list_accounts():
         if n.lower() == name.lower():
             return n
+    email = signed_in_email(SHARED_CONFIG)
+    if email != "-" and email.lower() == name.lower():
+        return "default"
     die(f"no account named {name}. Create it with: claude-account add {name}")
 
 
@@ -127,14 +157,20 @@ def read_json(path):
         return None
 
 
-def write_json_atomic(path, data, mode=None):
+def write_json_atomic(path, data, mode=None, mtime_ns=None):
     tmp = f"{path}.tmp-{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        if mode is not None:
+            os.chmod(tmp, mode)
+        if mtime_ns is not None:
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def signed_in_email(config_path):
@@ -152,22 +188,27 @@ def link_shared(name):
         os.makedirs(os.path.join(SHARED_ROOT, sub), exist_ok=True)
 
     notes = []
-    for entry in sorted(os.listdir(SHARED_ROOT)):
-        if entry in PER_ACCOUNT:
-            continue
+    for entry in sorted(set(os.listdir(SHARED_ROOT) + os.listdir(d))):
         target = os.path.join(SHARED_ROOT, entry)
         link = os.path.join(d, entry)
-        if os.path.islink(link):
-            if os.readlink(link) == target:
+        try:
+            if LOCK_OR_TEMP.search(entry) and os.path.islink(link) and os.readlink(link) == target:
+                os.unlink(link)  # made by an older version of this tool
+            if not is_shared(entry) or not os.path.lexists(target):
                 continue
-            os.unlink(link)
-        elif os.path.exists(link):
-            # Claude Code created a private copy before this entry was shared.
-            # Never delete it: park it next to the account and say so.
-            parked = f"{link}.private-{time.strftime('%Y%m%d-%H%M%S')}"
-            os.rename(link, parked)
-            notes.append(f"kept a private copy aside: {parked}")
-        os.symlink(target, link)
+            if os.path.islink(link):
+                if os.readlink(link) == target:
+                    continue
+                os.unlink(link)
+            elif os.path.exists(link):
+                # Claude Code created a private copy before this entry was shared.
+                # Never delete it: park it next to the account and say so.
+                parked = f"{link}.private-{time.strftime('%Y%m%d-%H%M%S')}"
+                os.rename(link, parked)
+                notes.append(f"kept a private copy aside: {parked}")
+            os.symlink(target, link)
+        except (FileExistsError, FileNotFoundError):
+            continue  # another window is doing the same right now
     return notes
 
 
@@ -181,6 +222,79 @@ def sync_mcp_servers(name):
     if dst.get("mcpServers") != src["mcpServers"]:
         dst["mcpServers"] = src["mcpServers"]
         write_json_atomic(path, dst, 0o600)
+
+
+def sessions_dir(name):
+    return os.path.join(SHARED_ROOT if name == "default" else account_dir(name), "sessions")
+
+
+def _is_running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+# In a note this tool wrote, so that it never takes one for the process's own.
+COPY_MARK = "copiedBy"
+# Left out of a copy: the address at which sessions of one account message each
+# other, and what the process is doing right now, which a copy would get wrong.
+NOT_COPIED = {"messagingSocketPath", "status", "statusUpdatedAt", "waitingFor", "takesClicks"}
+
+
+def share_running_sessions():
+    """Tell Claude, on every account, what is still open on the others.
+
+    Claude Code notes every running process in <config dir>/sessions/<pid>.json,
+    and warns before it opens a conversation that one of them still holds: two
+    processes on one conversation lose each other's messages. That folder is per
+    account, so the warning would miss a process on another one. Every account
+    therefore gets a copy of the others' notes. ~/.claude counts even when the
+    default account is not used: right after a reload the VS Code extension looks
+    there, until it has found out which folder the account uses.
+
+    A process updates only its own note, for example when it moves on to another
+    conversation. So this runs at every switch, and each minute while the panel
+    is open. A copy goes when its process has ended; Claude Code cleans up its own
+    notes. The .key files beside them are never copied.
+    """
+    accounts = ["default"] + list_accounts()
+    newest = {}  # file name -> (modified, note), as the process itself wrote it
+    for account in accounts:
+        for path in glob.glob(os.path.join(glob.escape(sessions_dir(account)), "*.json")):
+            entry = os.path.basename(path)
+            if not re.fullmatch(r"[1-9][0-9]*\.json", entry):
+                continue
+            running = _is_running(int(entry[:-len(".json")]))
+            try:
+                modified, note = os.stat(path).st_mtime_ns, read_json(path)
+                if not isinstance(note, dict):
+                    continue
+                if COPY_MARK in note:
+                    if not running:
+                        os.unlink(path)
+                elif running and modified > newest.get(entry, (0,))[0]:
+                    newest[entry] = (modified, note)
+            except OSError:
+                continue
+    for account in accounts:
+        for entry, (modified, note) in newest.items():
+            path = os.path.join(sessions_dir(account), entry)
+            try:
+                # Only ever replace a copy, never what Claude Code wrote itself, and not
+                # what cannot be read either: Claude Code may be writing it right now.
+                # A copy has the time of the note it was made from.
+                if os.path.exists(path):
+                    there = read_json(path)
+                    if not isinstance(there, dict) or COPY_MARK not in there or os.stat(path).st_mtime_ns >= modified:
+                        continue
+                if not os.path.isdir(sessions_dir(account)):
+                    os.mkdir(sessions_dir(account), 0o700)  # never the account's folder: it may just have been removed
+                copy = {k: v for k, v in note.items() if k not in NOT_COPIED}
+                write_json_atomic(path, {**copy, COPY_MARK: "claude-account"}, 0o600, modified)
+            except (OSError, ValueError):
+                continue  # only the warning is lost: never a reason to stop a switch
 
 
 # ---------------------------------------------------------------- vscode ---
@@ -218,16 +332,15 @@ def strip_jsonc(text):
             had_comments = True
             j = text.find("*/", i + 2)
             i = n if j < 0 else j + 2
-        elif c == ",":
-            # Drop a comma that is followed (after whitespace) by } or ].
-            j = i + 1
-            while j < n and text[j] in " \t\r\n":
-                j += 1
-            if j < n and text[j] in "}]":
-                i += 1
-            else:
-                out.append(c)
-                i += 1
+        elif c in "}]":
+            # Drop a trailing comma, also when a comment stood in between.
+            k = len(out) - 1
+            while k >= 0 and out[k] in " \t\r\n":
+                k -= 1
+            if k >= 0 and out[k] == ",":
+                del out[k]
+            out.append(c)
+            i += 1
         else:
             out.append(c)
             i += 1
@@ -237,10 +350,12 @@ def strip_jsonc(text):
 def read_vscode_settings():
     """Return (settings, had_comments). Missing file -> ({}, False)."""
     try:
-        with open(VSCODE_SETTINGS, encoding="utf-8") as f:
+        with open(VSCODE_SETTINGS, encoding="utf-8-sig") as f:
             raw = f.read()
     except FileNotFoundError:
         return {}, False
+    except (OSError, UnicodeDecodeError) as e:
+        raise UserError(f"cannot read VS Code settings ({VSCODE_SETTINGS}): {e}")
     if not raw.strip():
         return {}, False
     text, had_comments = strip_jsonc(raw)
@@ -253,12 +368,29 @@ def read_vscode_settings():
     return data, had_comments
 
 
-def vscode_current():
+def vscode_settings():
+    """VS Code's settings, or None when they cannot be read."""
     try:
-        data, _ = read_vscode_settings()
+        return read_vscode_settings()[0]
     except UserError:
-        return "default"
-    for item in data.get(SETTING_KEY, []) or []:
+        return None
+
+
+def claude_env(settings):
+    """The variables Claude's extension passes on. It takes a list, and an object as well."""
+    env = settings.get(SETTING_KEY) or []
+    if isinstance(env, dict):
+        text = lambda v: v if isinstance(v, str) else "" if v is None else json.dumps(v)
+        return [{"name": k, "value": text(v)} for k, v in env.items()]
+    return env if isinstance(env, list) else []
+
+
+def continues_conversations(settings):
+    return settings.get(CONTINUE_SETTING) is not False
+
+
+def vscode_current():
+    for item in claude_env(vscode_settings() or {}):
         if isinstance(item, dict) and item.get("name") == ENV_NAME:
             value = item.get("value", "")
             prefix = ACCOUNTS_ROOT + os.sep
@@ -270,13 +402,24 @@ def vscode_current():
 
 def vscode_set(name):
     data, had_comments = read_vscode_settings()
+    ours = []
+    if name != "default":
+        # Absolute path: the extension does not expand "~".
+        ours.append({"name": ENV_NAME, "value": account_dir(name)})
+    if continues_conversations(data):
+        # On "default" too: conversations started on another account continue there.
+        ours.append({"name": CONTINUE_ENV, "value": "1"})
+    others = [
+        i for i in claude_env(data)
+        if not (isinstance(i, dict) and i.get("name") in (ENV_NAME, CONTINUE_ENV))
+    ]
     if had_comments:
         # Rewriting the file would throw the comments away.
-        value = "[]" if name == "default" else json.dumps([{"name": ENV_NAME, "value": account_dir(name)}])
         raise UserError(
             f"{VSCODE_SETTINGS} has comments, which this command would lose.\n"
-            "       Switch from the Claude accounts panel in VS Code instead, or set by hand:\n"
-            f'       "{SETTING_KEY}": {value}'
+            "       Switch from the Claude accounts panel in VS Code instead, or set by hand"
+            + (" (and keep the other entries you have there)" if others else "") + ":\n"
+            f'       "{SETTING_KEY}": {json.dumps(ours)}'
         )
     os.makedirs(os.path.dirname(VSCODE_SETTINGS), exist_ok=True)
 
@@ -284,18 +427,12 @@ def vscode_set(name):
     if os.path.exists(VSCODE_SETTINGS) and not os.path.exists(backup):
         shutil.copy2(VSCODE_SETTINGS, backup)
 
-    env = [
-        i for i in (data.get(SETTING_KEY) or [])
-        if not (isinstance(i, dict) and i.get("name") == ENV_NAME)
-    ]
-    if name != "default":
-        # Absolute path: the extension does not expand "~".
-        env.append({"name": ENV_NAME, "value": account_dir(name)})
-    if env:
-        data[SETTING_KEY] = env
+    if others + ours:
+        data[SETTING_KEY] = others + ours
     else:
         data.pop(SETTING_KEY, None)
-    write_json_atomic(VSCODE_SETTINGS, data)
+    path = os.path.realpath(VSCODE_SETTINGS)  # a link into a dotfiles folder stays a link
+    write_json_atomic(path, data, stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else None)
 
 
 # -------------------------------------------------------------- commands ---
@@ -367,6 +504,7 @@ def cmd_use(args):
         sync_mcp_servers(name)
         if signed_in_email(os.path.join(account_dir(name), ".claude.json")) == "-":
             print(f"note: {name} is not signed in yet. Run: claude-account login {name}")
+    share_running_sessions()
     if no_vscode:
         print(f"prepared: {name}")
         return
@@ -389,7 +527,15 @@ def cmd_run(args):
     if name != "default":
         link_shared(name)
         sync_mcp_servers(name)
-    os.execvpe("claude", ["claude"] + args[1:], env_for(name))
+    share_running_sessions()
+    env = env_for(name)
+    settings = vscode_settings()
+    if settings is None:  # it may be turned off there: leave the question to Claude Code
+        print(f"note: cannot read {VSCODE_SETTINGS}, so Claude Code may ask before it continues\n"
+              "      a conversation that another account started", file=sys.stderr)
+    elif continues_conversations(settings):
+        env[CONTINUE_ENV] = "1"
+    os.execvpe("claude", ["claude"] + args[1:], env)
 
 
 def cmd_status(_args):
@@ -414,12 +560,16 @@ def cmd_remove(args):
         print("cancelled.")
         return
     # Point VS Code away first: if that fails, nothing has been removed yet.
+    read_vscode_settings()  # stops here when they cannot be read: VS Code may be using it
     if vscode_current() == name:
         vscode_set("default")
         print("VS Code was using it; switched back to default.")
     subprocess.call(["claude", "auth", "logout"], env=env_for(name))
+    # Under another name first: another window may be writing notes into the folder.
+    gone = os.path.join(ACCOUNTS_ROOT, f".removed-{os.getpid()}")
+    os.rename(d, gone)
     # rmtree removes the symlinks themselves and never follows them into ~/.claude.
-    shutil.rmtree(d)
+    shutil.rmtree(gone)
     print(f"removed {d}")
 
 
@@ -559,10 +709,10 @@ def cmd_refresh(args):
 
 # ------------------------------------------------------------- sessions ---
 #
-# Claude Code's VS Code extension keeps a conversation's claude process alive
-# across window reloads while it runs background jobs (dev servers, deploys),
-# and reattaches the tab to it. That process keeps the account it started
-# with. These commands make such processes visible, and stop one on request.
+# A conversation keeps the account its claude process started with. After a
+# switch that is still the old one in every VS Code window that has not reloaded.
+# A reload ends the process and its background jobs (dev servers, deploys).
+# These commands show such processes with their jobs, and stop one on request.
 
 SESSION_EXE = re.compile(r"(/native-binary/claude|/\.local/share/claude/versions/[^/\s]+|/bin/claude)$")
 # Short-lived helpers Claude runs all the time: not worth naming as a job.
@@ -570,9 +720,16 @@ NOT_A_JOB = re.compile(r"^(sleep|head|tail|cat|grep|ugrep|rg|find|ls|sed|awk|wc|
 MCP_HINT = re.compile(r"mcp|desktop-commander|context7|modelcontextprotocol", re.I)
 
 
+def _output(cmd, **env):
+    """What a command prints. Another program's command line can hold any bytes,
+    also half a character: that must not stop this one."""
+    return subprocess.run(cmd, env=dict(os.environ, **env), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding="utf-8", errors="replace").stdout
+
+
 def _ps_table():
     """pid -> (ppid, command line) for every process."""
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    out = _output(["ps", "-axo", "pid=,ppid=,command="])
     table = {}
     for line in out.splitlines():
         parts = line.split(None, 2)
@@ -596,7 +753,7 @@ def _config_dir_of(pid):
         except OSError:
             return None
         return ""
-    out = subprocess.run(["ps", "-E", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    out = _output(["ps", "-E", "-o", "command=", "-p", str(pid)])
     if not out:
         return None
     m = re.search(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", out)
@@ -614,8 +771,8 @@ def _cwds(pids):
             except OSError:
                 pass
         return res
-    out = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, pids))],
-                         capture_output=True, text=True).stdout
+    # In other locales lsof prints a folder like "Masaüstü" with \x codes.
+    out = _output(["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(map(str, pids))], LC_ALL="en_US.UTF-8")
     res, cur = {}, None
     for line in out.splitlines():
         if line.startswith("p"):
@@ -713,13 +870,14 @@ def find_sessions():
 
 
 def cmd_sessions(args):
+    share_running_sessions()  # the panel asks every minute, which keeps the copies current
     sessions = find_sessions()
-    if "--json" in args:
-        print(json.dumps({"current": vscode_current(), "sessions": sessions}))
-        return
     current = vscode_current()
+    if "--json" in args:
+        print(json.dumps({"current": current, "sessions": sessions}))
+        return
     if not sessions:
-        print("no Claude sessions running")
+        print("no Claude conversations running in VS Code (those in a terminal are not listed)")
         return
     for s in sessions:
         mark = "  " if s["account"] == current else "! "
@@ -730,17 +888,20 @@ def cmd_sessions(args):
     stale = [s for s in sessions if s["account"] != current]
     if stale:
         print(f"\n! = still running as another account than the one VS Code uses ({current}).")
-        print("  New messages in those conversations can go to that account until the process ends.")
-        print("  Stop one when its jobs are done:  claude-account stop <pid>")
+        print("  New messages in those conversations go to that account until the process ends.")
+        print("  Stop one once its jobs are done:  claude-account stop <pid> --when-done")
+        print("  Stop one now, with its jobs:      claude-account stop <pid>")
 
 
 PENDING_DIR = os.path.join(ACCOUNTS_ROOT, ".stop-pending")
 
 
 def _start_time(pid):
-    """Process start time as ps prints it, to tell a reused pid apart."""
-    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return out or None
+    """Process start time as ps prints it, to tell a reused pid apart.
+
+    Always in the same language and time zone: a terminal and VS Code can differ in both.
+    """
+    return _output(["ps", "-o", "lstart=", "-p", str(pid)], LC_ALL="C", TZ="UTC").strip() or None
 
 
 def _pending_path(pid, started):
@@ -801,18 +962,24 @@ def cmd_wait_and_stop(args):
     deadline = time.time() + 24 * 3600
     try:
         while time.time() < deadline:
-            if (_start_time(pid) or "") != started or not os.path.exists(marker):
-                return  # the process ended on its own, or the stop was cancelled
-            table = _ps_table()
-            children = {}
-            for p, (pp, _) in table.items():
-                children.setdefault(pp, []).append(p)
-            idle = idle + 1 if not _jobs_under(pid, table, children) else 0
-            if idle >= 2:
-                os.kill(pid, 15)
-                with open(log, "a") as f:
-                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} stopped {pid} after its jobs finished\n")
-                return
+            if not os.path.exists(marker) or not _is_running(pid):
+                return  # the stop was cancelled, or the process ended on its own
+            try:
+                now, table = _start_time(pid), _ps_table()
+            except OSError:
+                now, table = None, {}  # no look this time, for example too many processes
+            if now and now != started:
+                return  # another process has this number by now
+            if pid in table:  # or else ps gave nothing, which does not mean "no jobs"
+                children = {}
+                for p, (pp, _) in table.items():
+                    children.setdefault(pp, []).append(p)
+                idle = idle + 1 if not _jobs_under(pid, table, children) else 0
+                if idle >= 2:
+                    os.kill(pid, 15)
+                    with open(log, "a") as f:
+                        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} stopped {pid} after its jobs finished\n")
+                    return
             time.sleep(poll)
     finally:
         try:
